@@ -5,6 +5,7 @@ import SwiftUI
 struct GuidePage: View {
     @ObservedObject var model: PlayerModel
     @ObservedObject var guide: ProgramGuide
+    @ObservedObject var reservations: ReservationStore
     @State private var day = GuidePage.broadcastDay(of: Date())
 
     /// 1 分の高さ
@@ -128,7 +129,10 @@ struct GuidePage: View {
             ForEach(events) { event in
                 let top = max(0, event.start.timeIntervalSince(start)) / 60 * Self.minuteHeight
                 let bottom = min(86_400, event.end.timeIntervalSince(start)) / 60 * Self.minuteHeight
-                GuideCell(event: event, onAir: event.start <= Date() && Date() < event.end)
+                let reservation = reservations.reservation(for: event, channel: channel.channel)
+                GuideCell(event: event, onAir: event.start <= Date() && Date() < event.end, reservation: reservation,
+                          onReserve: { model.reserve(event, on: channel) },
+                          onCancel: { reservation.map { reservations.cancel($0.id) } })
                     .frame(width: Self.columnWidth - 1, height: max(1, bottom - top - 1), alignment: .topLeading)
                     .offset(y: top)
             }
@@ -222,15 +226,25 @@ struct GuidePage: View {
     }
 }
 
-/// 番組表の 1 枠。開始時刻、番組名、説明を入るだけ出す
+/// 番組表の 1 枠。開始時刻、番組名、説明を入るだけ出す。右クリックで予約録画する・取り消す
 struct GuideCell: View {
     let event: GuideEvent
     let onAir: Bool
+    /// この番組の、まだ終わっていない予約
+    var reservation: RecordingReservation? = nil
+    var onReserve: () -> Void = {}
+    var onCancel: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(GuidePage.time(event.start)).font(.system(size: 11)).monospacedDigit().foregroundStyle(Color.placeholder)
+                // 予約した番組には赤い点を付ける（録画中は「録画中」）
+                if let reservation {
+                    Text(reservation.status == .recording ? "● 録画中" : "● 予約")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.recording)
+                }
                 Text(event.title).font(.system(size: 12, weight: .semibold))
             }
             if !event.text.isEmpty {
@@ -242,5 +256,18 @@ struct GuideCell: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background((onAir ? Color.onAir : Color.button).opacity(GuidePage.opacity))
         .clipped()
+        .contextMenu {
+            switch reservation?.status {
+            case .scheduled?:
+                Button("予約を取り消す") { onCancel() }
+            case .recording?:
+                Button("予約録画中") {}
+                    .disabled(true)
+            default:
+                // 始まっている番組は予約できない
+                Button("この番組を予約録画する") { onReserve() }
+                    .disabled(event.start <= Date())
+            }
+        }
     }
 }

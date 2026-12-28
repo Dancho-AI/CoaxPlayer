@@ -321,7 +321,7 @@ struct PlayerPage: View {
                 .overlay(alignment: .bottom) {
                     if model.showsGuide && !model.channels.isEmpty {
                         GeometryReader { geometry in
-                            GuidePage(model: model, guide: model.guide)
+                            GuidePage(model: model, guide: model.guide, reservations: model.reservations)
                                 .frame(height: geometry.size.height / 2)
                                 .frame(maxHeight: .infinity, alignment: .bottom)
                         }
@@ -667,6 +667,23 @@ struct SettingsView: View {
             }
             .tabItem { Label("番組表", systemImage: "calendar") }
             page {
+                Section("MP4 への自動変換") {
+                    Toggle("録画を止めたら MP4 に圧縮する", isOn: $model.mp4AutoConvert)
+                    if model.mp4AutoConvert {
+                        Picker("コーデック", selection: $model.mp4Codec) {
+                            ForEach(Mp4Codec.allCases) { Text($0.label).tag($0) }
+                        }
+                        Picker("画質", selection: $model.mp4Preset) {
+                            ForEach(Mp4Preset.allCases) { preset in
+                                Text("\(preset.label)（\(preset.bitrate(model.mp4Codec))bps）").tag(preset)
+                            }
+                        }
+                        Toggle("変換できたら TS を消す", isOn: $model.mp4DeleteTS)
+                    }
+                    Text("同梱の ffmpeg で、Mac のハードウェアエンコーダー（VideoToolbox）を使って圧縮する。音声は主音声だけを AAC にする。変換は 1 本ずつ順に行う。失敗したときは TS を残す。オンの間は下の「録画の変換」の引数は使わない")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Section("録画の変換") {
                     TextField("ffmpeg の引数", text: $model.convertArguments, prompt: Text("空なら TS のまま"), axis: .vertical)
                         .font(.system(.caption, design: .monospaced))
@@ -676,12 +693,17 @@ struct SettingsView: View {
                         Button("消す") { model.convertArguments = "" }
                             .disabled(model.convertArguments.isEmpty)
                     }
-                    Text("録画を止めたあと、同梱の ffmpeg にこの引数を渡す。{in} は TS、{out} は拡張子を除いたパス、{video}・{audio} は再生していた映像と音声。例は主音声だけの MP4 を作る")
+                    Text("MP4 への自動変換がオフのとき、録画を止めたあと、同梱の ffmpeg にこの引数を渡す。{in} は TS、{out} は拡張子を除いたパス、{video}・{audio} は再生していた映像と音声。例は主音声だけの MP4 を作る")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                .disabled(model.mp4AutoConvert)
             }
             .tabItem { Label("録画", systemImage: "record.circle") }
+            page {
+                ReservationList(store: model.reservations)
+            }
+            .tabItem { Label("予約", systemImage: "clock") }
         }
         .frame(width: 520, height: 520)
     }
@@ -706,6 +728,68 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.decoderSetting = url.path
+    }
+}
+
+/// 設定画面の「予約」タブ。予約を新しい順に並べ、予約中のものは取り消し、終わったものは一覧から消せる
+struct ReservationList: View {
+    @ObservedObject var store: ReservationStore
+
+    var body: some View {
+        Section("予約録画") {
+            if store.reservations.isEmpty {
+                Text("予約はない。番組表（G）の番組を右クリックして予約する")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(store.reservations.sorted { ($0.start, $0.createdAt) > ($1.start, $1.createdAt) }) { reservation in
+                row(reservation)
+            }
+        }
+        Section {
+            Text("予約の時刻にはアプリを起動したままにしておく。見ている局が違えば、予約の局へ切り替える。手動で録画している間は割り込まず、その予約は失敗になる。録画は番組の終わりの 60 秒後まで続ける")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func row(_ reservation: RecordingReservation) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(reservation.title.isEmpty ? "（番組名なし）" : reservation.title)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("\(Self.date(reservation.start))〜\(GuidePage.time(reservation.end))  \(reservation.number) \(reservation.channelName)")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                if let reason = reservation.failureReason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Text(reservation.status.label)
+                .font(.caption)
+                .foregroundStyle(reservation.status == .recording || reservation.status == .failed ? Color.recording : .secondary)
+            switch reservation.status {
+            case .scheduled:
+                Button("取消") { store.cancel(reservation.id) }
+            case .recording:
+                EmptyView()
+            case .completed, .failed, .cancelled:
+                Button("削除") { store.remove(reservation.id) }
+            }
+        }
+        .help(reservation.outputPath ?? "")
+    }
+
+    static func date(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ja_JP")
+        f.timeZone = ProgramGuide.tokyo
+        f.dateFormat = "M/d（E）H:mm"
+        return f.string(from: date)
     }
 }
 

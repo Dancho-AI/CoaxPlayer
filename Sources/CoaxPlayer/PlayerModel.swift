@@ -132,6 +132,53 @@ final class PlayerModel: ObservableObject {
     }
     /// 設定画面の「例を入れる」で入れる引数。主音声だけの MP4 にする
     static let convertExample = "-dual_mono_mode main -i {in} -map {video} -map {audio} -c:v copy -c:a aac -b:a 128k -movflags +faststart {out}.mp4"
+    /// 録画を止めたあと、VideoToolbox で MP4 に圧縮する。オンのときは convertArguments を使わない。選んでいなければオン
+    @Published var mp4AutoConvert = UserDefaults.standard.object(forKey: "mp4AutoConvert") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(mp4AutoConvert, forKey: "mp4AutoConvert") }
+    }
+    @Published var mp4Codec = Mp4Codec(rawValue: UserDefaults.standard.string(forKey: "mp4Codec") ?? "") ?? .h264 {
+        didSet { UserDefaults.standard.set(mp4Codec.rawValue, forKey: "mp4Codec") }
+    }
+    @Published var mp4Preset = Mp4Preset(rawValue: UserDefaults.standard.string(forKey: "mp4Preset") ?? "") ?? .standard {
+        didSet { UserDefaults.standard.set(mp4Preset.rawValue, forKey: "mp4Preset") }
+    }
+    /// MP4 にできたら TS を消す（失敗したときは残す）
+    @Published var mp4DeleteTS = UserDefaults.standard.bool(forKey: "mp4DeleteTS") {
+        didSet { UserDefaults.standard.set(mp4DeleteTS, forKey: "mp4DeleteTS") }
+    }
+
+    /// 予約録画の一覧
+    let reservations = ReservationStore()
+    /// 予約の開始と終わりを見張る
+    private var reservationTimer: Timer?
+    /// 録画の出所。手動か、どの予約か
+    enum RecordingSource: Equatable {
+        case manual
+        case reservation(UUID)
+    }
+    /// 今の録画の出所。録画していなければ nil
+    @Published private(set) var recordingSource: RecordingSource?
+    /// 録画を止める理由。予約の状態をどう変えるかを決める
+    private enum RecordingEnd {
+        /// 選局し直しなど、内部で止めた。予約の録画は、予定の時間内なら続きのファイルに書き直す
+        case stopped
+        /// 録画のボタンで止めた
+        case user
+        /// 予約の終わり（番組の終わり + 60 秒）
+        case scheduled
+        /// アプリの終了
+        case shutdown
+    }
+    /// 予約録画を進めている予約（録画中か、選局し直しなどで途切れて続きを待っている）
+    private var activeReservationID: UUID?
+    /// 予約の録画が途切れた時刻。続きを書き始めたら nil
+    private var reservationInterruptedAt: Date?
+    /// 予約の録画のファイルの数（続きのファイルに「_2」などを付ける）
+    private var reservationParts = 0
+    /// 開始時刻を過ぎ、選局を待っている予約
+    private var pendingReservationID: UUID?
+    /// 予約のために選局した（1 つの予約で 1 回だけ選ぶ）
+    private var reservationTuned: UUID?
 
     /// 選局した TS を通す外部のデコーダー。stdin から TS を読んで stdout に書くもの。
     /// 起動引数、設定画面、Homebrew で入れたものの順に探し、どれも無ければワンセグを再生する
@@ -208,6 +255,9 @@ final class PlayerModel: ObservableObject {
         if config.debug { startDebugLog() }
         Trace.enabled = config.debug
         if decoderPath != nil && !usesPix { startPCSC() }
+        // 前回、録画中に落ちていれば、録画していないと書き直す
+        SharedRecordingState.resetIfStale()
+        startReservationTimer()
     }
 
     /// ネットの番組表を取り、6 時間ごとに取り直す（失敗したら 10 分後）。切ったときは、ネットの番組を消す
@@ -845,17 +895,32 @@ final class PlayerModel: ObservableObject {
 
     func toggleRecording() {
         if recording != nil {
-            finishRecording()
+            finishRecording(.user)
             return
         }
-        guard let tee, let current else { return }
-        let url = recordingURL(current)
+        guard let current else { return }
+        startRecording(to: recordingURL(current), channel: current, title: nowTitle, source: .manual, plannedEnd: nil)
+    }
+
+    /// 録画を始める。手動の録画も予約の録画もここを通し、共有の録画の状態を書き出す
+    @discardableResult
+    private func startRecording(to url: URL, channel: Channel, title: String?, source: RecordingSource,
+                                plannedEnd: Date?, startedAt: Date = Date()) -> Bool {
+        guard let tee else { return false }
         do {
             try tee.startRecording(to: url)
-            recording = url
         } catch {
             status = "録画を始められません: \(error.localizedDescription)"
+            return false
         }
+        recording = url
+        recordingSource = source
+        let sourceName = if case .reservation = source { "reservation" } else { "manual" }
+        SharedRecordingState(recording: .init(physical: channel.channel, channelName: channel.name, title: title,
+                                              startedAt: startedAt, plannedEndAt: plannedEnd, source: sourceName,
+                                              filePath: url.path),
+                             updatedAt: Date()).write()
+        return true
     }
 
     /// 局ロゴは数分おきにしか送られないので、受け取ったものを保存しておき、選局したらまずそれを出す
@@ -975,20 +1040,219 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    private func finishRecording() {
+    private func finishRecording(_ end: RecordingEnd = .stopped) {
         guard let url = recording else { return }
+        let source = recordingSource
         tee?.stopRecording()
         recording = nil
+        recordingSource = nil
         // 変換では再生中の映像と音声を選べるようにする。フルセグも届いているときに、再生していない方を選ばないため
         let video = player.int64Property("current-tracks/video/src-id")
         let audio = player.int64Property("current-tracks/audio/src-id")
         convert(url, video: video, audio: audio)
+
+        guard case .reservation(let id) = source, id == activeReservationID else {
+            SharedRecordingState(recording: nil, updatedAt: Date()).write()
+            return
+        }
+        switch end {
+        case .scheduled:
+            endActiveReservation(.completed)
+        case .user:
+            endActiveReservation(.cancelled, reason: "録画のボタンで止めた")
+        case .shutdown:
+            endActiveReservation(.failed, reason: "録画中にアプリを終了した")
+        case .stopped:
+            if let reservation = reservations.reservation(id: id), Date() >= reservation.end {
+                endActiveReservation(.completed)
+            } else {
+                // 選局し直しなどで途切れた。予定の時間内なので、選局が戻ったら続きのファイルに書く。
+                // 共有の録画の状態は録画中のままにする（ほかのアプリにチューナーを使わせない）
+                reservationInterruptedAt = Date()
+                reservationTuned = nil
+            }
+        }
+    }
+
+    // MARK: - 予約録画
+
+    /// 番組表の番組を予約する。始まっている番組は予約しない
+    func reserve(_ event: GuideEvent, on channel: Channel) {
+        guard event.start > Date() else { return }
+        if reservations.add(RecordingReservation(event: event, channel: channel)) {
+            status = "予約しました: \(GuidePage.time(event.start)) \(channel.name) \(event.title)"
+        }
+    }
+
+    private func startReservationTimer() {
+        reservationTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkReservations() }
+        }
+        // 最初の確認もタイマーに任せる。init の中で選局すると、続く起動時のデバイスの確認（stop を呼ぶ）で止まる
+    }
+
+    /// 予約の開始と終わりを確かめる。2 秒ごとに呼ぶ
+    private func checkReservations(now: Date = Date()) {
+        // 選局を待っている間に取り消された予約は待たない
+        if let id = pendingReservationID, reservations.reservation(id: id)?.status != .scheduled {
+            pendingReservationID = nil
+            reservationTuned = nil
+        }
+        if let id = activeReservationID {
+            if let reservation = reservations.reservation(id: id), reservation.status == .recording {
+                if now >= reservation.end.addingTimeInterval(ReservationStore.endMargin) {
+                    if recordingSource == .reservation(id) {
+                        finishRecording(.scheduled)
+                    } else {
+                        endActiveReservation(.completed)
+                    }
+                } else if recording == nil {
+                    resumeReservation(reservation, now: now)
+                }
+            } else {
+                activeReservationID = nil
+            }
+        }
+        let due = reservations.reservations
+            .filter { $0.status == .scheduled && $0.start <= now }
+            .sorted { ($0.start, $0.createdAt) < ($1.start, $1.createdAt) }
+        for reservation in due { startReservation(reservation, now: now) }
+    }
+
+    /// 開始時刻を過ぎた予約の録画を始める。選局が終わるまでは、開始時刻から 30 秒まで試し続ける
+    private func startReservation(_ reservation: RecordingReservation, now: Date) {
+        let id = reservation.id
+        if now > reservation.start.addingTimeInterval(ReservationStore.startWindow) {
+            failReservation(id, reason: reservationTuned == id ? "選局が間に合わなかった" : "開始時刻に間に合わなかった（スリープなど）")
+            return
+        }
+        // 先に始まった予約の選局を待っている間は、ほかの予約は待たせる（30 秒を過ぎたら失敗）
+        if let pending = pendingReservationID, pending != id { return }
+        if scanning {
+            failReservation(id, reason: "スキャン中だった")
+            return
+        }
+        // チューナーは 1 つ。手動の録画には割り込まない。前の予約は、延長（終わりの 60 秒）の間なら止めて次を始める
+        if recording != nil, recordingSource == .manual || recordingSource == nil {
+            failReservation(id, reason: "手動録画中だった")
+            return
+        }
+        if let active = activeReservationID, active != id {
+            guard let other = reservations.reservation(id: active), now >= other.end else {
+                failReservation(id, reason: "別の予約を録画中だった")
+                return
+            }
+            if recordingSource == .reservation(active) {
+                finishRecording(.scheduled)
+            } else {
+                endActiveReservation(.completed)
+            }
+        }
+        guard let channel = channels.first(where: { $0.channel == reservation.channel }) else {
+            failReservation(id, reason: "\(reservation.channel) がチャンネル一覧にない")
+            return
+        }
+        pendingReservationID = id
+        if current?.channel == channel.channel, tee != nil {
+            beginReservationRecording(reservation, channel: channel)
+        } else if reservationTuned != id {
+            reservationTuned = id
+            play(channel)
+            status = "予約録画のため \(channel.number) \(channel.name) に切り替えました（\(reservation.title)）"
+        }
+    }
+
+    private func beginReservationRecording(_ reservation: RecordingReservation, channel: Channel) {
+        let url = Self.unused(recordingURL(channel, title: reservation.title, at: reservation.start))
+        guard startRecording(to: url, channel: channel, title: reservation.title, source: .reservation(reservation.id),
+                             plannedEnd: reservation.end.addingTimeInterval(ReservationStore.endMargin)) else {
+            // 書き始められなかった。30 秒の間は次の確認でもう一度試す
+            return
+        }
+        reservations.update(reservation.id) {
+            $0.status = .recording
+            $0.outputPath = url.path
+        }
+        activeReservationID = reservation.id
+        reservationParts = 1
+        reservationInterruptedAt = nil
+        pendingReservationID = nil
+        reservationTuned = nil
+        status = "予約録画中: \(reservation.title)"
+    }
+
+    /// 途切れた予約の録画を続ける。同じ局を選局し直したら続きのファイルに書き、ほかの局に替えられたら失敗にする
+    private func resumeReservation(_ reservation: RecordingReservation, now: Date) {
+        guard let channel = channels.first(where: { $0.channel == reservation.channel }) else {
+            endActiveReservation(.failed, reason: "\(reservation.channel) がチャンネル一覧にない")
+            return
+        }
+        if scanning {
+            endActiveReservation(.failed, reason: "スキャンで録画が止まった")
+            return
+        }
+        let since = now.timeIntervalSince(reservationInterruptedAt ?? now)
+        if current?.channel == channel.channel, tee != nil {
+            let url = Self.unused(recordingURL(channel, title: reservation.title, at: reservation.start,
+                                               suffix: "_\(reservationParts + 1)"))
+            if startRecording(to: url, channel: channel, title: reservation.title, source: .reservation(reservation.id),
+                              plannedEnd: reservation.end.addingTimeInterval(ReservationStore.endMargin),
+                              startedAt: reservation.start) {
+                reservationParts += 1
+                reservationInterruptedAt = nil
+                reservationTuned = nil
+            }
+        } else if let current, current.channel != channel.channel {
+            endActiveReservation(.failed, reason: "録画中にほかの局へ切り替えた（途中まで保存）")
+        } else if since > 60 {
+            endActiveReservation(.failed, reason: "録画を再開できなかった（途中まで保存）")
+        } else if since > 10, reservationTuned != reservation.id {
+            // 止まったまま選局し直されない。予約を優先して選び直す
+            reservationTuned = reservation.id
+            play(channel)
+            status = "予約録画を続けるため \(channel.number) \(channel.name) を選局し直しました"
+        }
+    }
+
+    /// 予約録画を終える。録画のファイルは finishRecording で閉じておく
+    private func endActiveReservation(_ status: RecordingReservation.Status, reason: String? = nil) {
+        guard let id = activeReservationID else { return }
+        activeReservationID = nil
+        reservationInterruptedAt = nil
+        reservationTuned = nil
+        reservations.update(id) {
+            $0.status = status
+            $0.failureReason = reason
+        }
+        // 途切れている間に手動で録画を始めていれば、その録画の状態を残す
+        if recording == nil { SharedRecordingState(recording: nil, updatedAt: Date()).write() }
+    }
+
+    /// 始められなかった予約を失敗にする
+    private func failReservation(_ id: UUID, reason: String) {
+        reservations.fail(id, reason: reason)
+        if pendingReservationID == id { pendingReservationID = nil }
+        if reservationTuned == id { reservationTuned = nil }
+        let title = reservations.reservation(id: id)?.title ?? ""
+        status = "予約録画を始められませんでした（\(reason)）: \(title)"
+    }
+
+    /// 同じ名前のファイルがあれば「_2」などを付けて、まだ無い名前にする
+    private static func unused(_ url: URL) -> URL {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return url }
+        let base = url.deletingPathExtension()
+        for n in 2... {
+            let candidate = URL(fileURLWithPath: base.path + "_\(n)").appendingPathExtension(url.pathExtension)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return url
     }
 
     /// 録画の TS から、主音声だけの MP4 を作る。TS は残す。映像はそのまま、音声は主音声だけにして AAC にし直す
     /// ffmpeg を起動する Process。引数は arguments に足す。
     /// .app では同梱した ffmpeg、無ければ PATH 上のもの（env は exec するので、止めると ffmpeg が止まる）
-    private static func ffmpeg() -> Process {
+    nonisolated static func ffmpeg() -> Process {
         let process = Process()
         let bundled = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("ffmpeg")
         if let bundled, FileManager.default.isExecutableFile(atPath: bundled.path) {
@@ -1001,8 +1265,15 @@ final class PlayerModel: ObservableObject {
         return process
     }
 
-    /// 設定画面の引数で、録画した TS を ffmpeg で変換する。引数が空なら何もしない（TS は残る）
+    /// 録画した TS を ffmpeg で変換する。MP4 の自動変換がオンなら、VideoToolbox で圧縮した MP4 を作る（1 本ずつ順に）。
+    /// オフなら設定画面の引数で変換し、引数が空なら何もしない（TS は残る）
     private func convert(_ ts: URL, video: Int64?, audio: Int64?) {
+        if mp4AutoConvert {
+            Mp4ConvertQueue.shared.enqueue(ts, profile: Mp4Profile(codec: mp4Codec, preset: mp4Preset, deleteTS: mp4DeleteTS),
+                                           video: video.map { "0:i:\($0)" } ?? "0:v:0",
+                                           audio: audio.map { "0:i:\($0)" } ?? "0:a:0")
+            return
+        }
         let template = convertArguments.split(whereSeparator: \.isWhitespace)
         guard !template.isEmpty else { return }
         // 空白で分けてから置き換えるので、パスに空白があっても 1 つの引数のまま渡る
@@ -1033,16 +1304,17 @@ final class PlayerModel: ObservableObject {
     }
 
 
-    /// ~/Movies/coax/日時_リモコンの番号_局名_番組名.ts
-    private func recordingURL(_ channel: Channel) -> URL {
+    /// ~/Movies/coax/日時_リモコンの番号_局名_番組名.ts。
+    /// 手動の録画は今の時刻と今の番組名、予約の録画は番組の開始時刻と予約した番組名を渡す
+    private func recordingURL(_ channel: Channel, title: String? = nil, at date: Date = Date(), suffix: String = "") -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HHmm"
-        var parts = [formatter.string(from: Date()), channel.number, channel.name]
-        if let title = nowTitle {
+        var parts = [formatter.string(from: date), channel.number, channel.name]
+        if let title = title ?? nowTitle, !title.isEmpty {
             parts.append(String(title.prefix(40)))
         }
         // パスに使えない文字は全角にする
-        let name = parts.joined(separator: "_")
+        let name = (parts.joined(separator: "_") + suffix)
             .replacingOccurrences(of: "/", with: "／")
             .replacingOccurrences(of: ":", with: "：")
         return FileManager.default.homeDirectoryForCurrentUser
@@ -1136,7 +1408,10 @@ final class PlayerModel: ObservableObject {
     func shutdown() {
         guide.save()
         debugTimer?.invalidate()
-        finishRecording()
+        reservationTimer?.invalidate()
+        finishRecording(.shutdown)
+        // 予約の録画が途切れて続きを待っていたとき
+        endActiveReservation(.failed, reason: "録画中にアプリを終了した")
         pixTS?.stop()
         pixTS = nil
         tuner?.stop()
