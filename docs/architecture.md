@@ -4,7 +4,7 @@
 
 - `Sources/CMpv` — libmpv の system library target（`module.modulemap`。ヘッダーとライブラリの場所は `Package.swift` で `.deps/prefix` を指定）
 - `Sources/CAribCaption` — libaribcaption の system library target
-- `Sources/CoaxPlayer/App.swift` — SwiftUI の画面と AppDelegate（終了時の後始末）。視聴画面だけの 1 ページ（上にデバイスの状態とボタン、映像とその下のチャンネルと番組の行、下に受信状態の 1 行。番組表は映像に重ねる）。設定画面（チューナー・スキャン・表示・番組表・録画・予約の 6 つのタブ）
+- `Sources/CoaxPlayer/App.swift` — SwiftUI の画面と AppDelegate（終了時の後始末）。視聴画面だけの 1 ページ（上にデバイスの状態とボタン、映像とその下のチャンネルと番組の行、下に受信状態の 1 行。番組表は映像に重ねる）。設定画面（チューナー・スキャン・表示・番組表・録画・予約・実況の 7 つのタブ）
 - `Sources/CoaxPlayer/PlayerModel.swift` — 起動引数、選局・停止、録画、予約録画の開始と終わり、スキャン、受信状態の保持
 - `Sources/CoaxPlayer/Reservation.swift` — 予約録画（`RecordingReservation`）と、その一覧の保持・保存（`ReservationStore`）
 - `Sources/CoaxPlayer/SharedRecordingState.swift` — 録画の状態をほかのアプリに知らせるファイル（`recording-state.json`）の書き出し
@@ -21,6 +21,11 @@
 - `Sources/CoaxPlayer/Guide.swift` — 視聴中に集めた番組表（`--schedule` の行）の保持と保存。ネットから取った番組との合わせ
 - `Sources/CoaxPlayer/NetGuide.swift` — J:COM の番組表からの番組表の取得
 - `Sources/CoaxPlayer/GuideView.swift` — 番組表（視聴画面の下半分に重ねる）
+- `Sources/CoaxPlayer/Jikkyo.swift` — ニコニコ実況の設定・状態（`JikkyoModel`）。見ている局に合わせた接続の切り替え、NG ワード、遅れの調整
+- `Sources/CoaxPlayer/JikkyoClient.swift` — NX-Jikkyo の WebSocket（視聴セッションとコメント）の受信と再接続
+- `Sources/CoaxPlayer/JikkyoChannels.swift` — 局 → 実況チャンネル（jk）の既定の対応と、設定での上書き
+- `Sources/CoaxPlayer/JikkyoOverlay.swift` — コメントの配置（`CommentStage`。行の衝突回避と間引き）と描画（`CommentCanvas`）
+- `Sources/CoaxPlayer/DebugSnapshot.swift` — 動作確認用。`--debug` と環境変数 `COAXPLAYER_SNAPSHOT` のときだけ、自分のウィンドウを撮り、実況のオン・オフや局の切り替えを決まった時刻に行う
 - `Sources/CoaxPlayer/Channels.swift` — `scan.json` から受信できたチャンネルを読む（リモコンの番号、局ロゴの在りかも）。スキャンで選べる範囲
 - `scripts/build-deps.sh` — libmpv と依存ライブラリのビルド
 - `scripts/bundle.sh` — `.app` の組み立て
@@ -198,6 +203,26 @@ mpv には字幕を描かせず（`sid=no`）、アプリが別のレイヤー�
 4. 予約の録画が選局し直しで途切れて続きを待つ間は、録画中のままにしておく（その間にほかのアプリにチューナーを使わせない）。続きを書き始めたら `filePath` を続きのファイルに書き直す（`startedAt` は番組の開始時刻のまま）
 5. 一時ファイルに書いてからリネームする。書けなくても録画は止めず、stderr に出す
 6. 起動したとき、ファイルが録画中のまま残っていれば（前回落ちたとき）false に書き直す
+
+## ニコニコ実況
+
+NX-Jikkyo（tsukumijima/NX-Jikkyo）から受信だけを行う（`JikkyoClient`）。外部のライブラリは使わず、`URLSessionWebSocketTask` で話す。手順は NX-Jikkyo の `server/app/routers/websocket.py` と KonomiTV の `LiveCommentManager.ts` に合わせた。
+
+1. 視聴セッション `wss://nx-jikkyo.tsukumijima.net/api/v1/channels/jkN/ws/watch` につなぎ、`{"type":"startWatching","data":{"reconnect":false}}` を送る。`seat`（`keepIntervalSec`）と `room`（`messageServer.uri`・`threadId`・`yourPostKey`）が届く。`ping` には `pong` を返し、`keepIntervalSec` ごとに `keepSeat` を送る（今のサーバーはどちらも読み捨てるが、互換のため送る）
+2. `room` の `messageServer.uri`（コメントの WebSocket。サブプロトコルは付けない）につなぎ、旧ニコ生と同じ `[{"ping":{"content":"rs:0"}},{"ping":{"content":"ps:0"}},{"thread":{"version":"20061206","thread":<threadId>,"threadkey":<yourPostKey>,"user_id":"","res_from":-10}},{"ping":{"content":"pf:0"}},{"ping":{"content":"rf:0"}}]` を送る
+3. `thread`（`resultcode` が 0）のあと過去のコメントが届き、`rf:0` の ping が返る。そこから後が今のコメント。過去のものは出さない
+4. コメントは `{"chat":{...}}`。`date`・`date_usec`（投稿の時刻）、`content`（本文）、`mail`（`184`・色の名前か `#RRGGBB`・`ue`/`naka`/`shita`・`big`/`medium`/`small`。後ろの語を優先）、`user_id` を使う。色の値は KonomiTV の `CommentUtils` に合わせた。`premium` が 2 以上で `/` で始まるもの（運営のコマンド）は出さない。改行は空白にし、120 文字で切る
+5. 視聴セッションの `disconnect`・`error`、どちらかのソケットが閉じたら、両方を閉じて 2 秒から倍々（最大 60 秒）の間隔でつなぎ直す。60 秒以上つながっていたら間隔を 2 秒に戻す（番組の切れ目の `END_PROGRAM` など）
+
+`PlayerModel.current` が変わるたびに `JikkyoModel.setChannel` を呼び、jk が変われば切ってつなぎ直す。オフ、チャンネルを見ていない、対応が無いときはつながない。どれもメインスレッドで動くが待たないので、選局・再生・録画の処理には入らない。
+
+描画は `CommentOverlayView`（映像と同じ枠）。SwiftUI のビューのままだと映像の NSView の下に隠れるので、`NSHostingView`（`hitTest` で nil を返し、クリックは下へ通す）に `CommentCanvas` を載せ、映像の上・字幕の下に重ねる。mpv には触らない。`TimelineView(.animation)` で毎フレーム `CommentStage.advance` を呼び、`Canvas` に `Text(verbatim:)` で描く（本文はマークアップとして読まない）。縁取りは影のフィルター（暗い色の文字は白、ほかは黒）。
+
+1. 出す時刻は「投稿の時刻 + 遅れの調整」（届いた時刻より前にはしない。15 秒より先にもしない）。待つ列は 400 件まで（溢れたら古いものを捨てる）
+2. 映像の高さを `13 / 文字の大きさの倍率` 行に分ける。流れるコメントはどれも `流れる速さ` の秒数で横切る（速さは `(映像の幅 + 文字の幅) / 秒数`）。上の行から、先のコメントの尾が右端から出きっていて、かつ追いつかない行を探す。無ければ、重なる相手の中で最も前に出たものの行へ重ねる
+3. 上・下の固定コメントは 3 秒出す。上（下）から空いた行に置き、無ければ最も古い固定コメントを消してその行へ置く。幅に収まらないときは縮める
+4. 同時に出すのは 80 件まで。超えたら古い順に消す
+5. 出すものが無い間は `TimelineView` を止める
 
 ## 実装上の制限
 
