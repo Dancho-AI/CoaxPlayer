@@ -115,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             model.startFromArguments()
             updater.check()
+            DebugSnapshot.start(model: model)
         }
     }
 
