@@ -234,7 +234,12 @@ final class PlayerModel: ObservableObject {
     /// coax の出力を mpv へ中継し、録画中はファイルにも書く
     private var tee: StreamTee?
     /// 再生中のチャンネル。録画のファイル名と、映像の下の行に使う
-    @Published private(set) var current: Channel?
+    @Published private(set) var current: Channel? {
+        // 実況の接続先を、見ている局に合わせて切り替える
+        didSet { jikkyo.setChannel(current) }
+    }
+    /// ニコニコ実況のコメント表示
+    let jikkyo = JikkyoModel()
     private var scanner: CoaxProcess?
     private var debugTimer: Timer?
     private var captionRenderer: CaptionRenderer?

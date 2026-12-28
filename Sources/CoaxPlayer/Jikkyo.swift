@@ -1,0 +1,202 @@
+import Foundation
+
+/// ニコニコ実況のコメント表示。見ている局に合わせて NX-Jikkyo の接続先を切り替え、届いたコメントを CommentStage へ渡す。
+/// つながらなくても、切れても、コメントが出ないだけで視聴と録画には関わらない
+@MainActor
+final class JikkyoModel: ObservableObject {
+    enum State: Equatable {
+        /// 実況をオフにしている
+        case off
+        /// チャンネルを見ていない（停止中・ファイルの再生）
+        case idle
+        /// この局には実況の対応が無い
+        case unavailable
+        case connecting(jk: Int)
+        case connected(jk: Int, viewers: Int?)
+        case retrying(jk: Int, reason: String, seconds: Int)
+    }
+
+    /// 起動したときの実況のオン・オフ
+    enum Startup: String, CaseIterable, Identifiable {
+        case last, on, off
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .last: "前回の状態を引き継ぐ"
+            case .on: "いつもオン"
+            case .off: "いつもオフ"
+            }
+        }
+    }
+
+    private static let defaults = UserDefaults.standard
+
+    /// プレイヤー画面のトグル。切り替えた状態を保存し、次の起動で引き継ぐ（設定の「起動したとき」が前回のときだけ）
+    @Published var enabled: Bool {
+        didSet {
+            Self.defaults.set(enabled, forKey: "jikkyoEnabled")
+            update()
+        }
+    }
+    @Published var startup = Startup(rawValue: defaults.string(forKey: "jikkyoStartup") ?? "") ?? .last {
+        didSet { Self.defaults.set(startup.rawValue, forKey: "jikkyoStartup") }
+    }
+    /// 0.1〜1
+    @Published var opacity = defaults.object(forKey: "jikkyoOpacity") as? Double ?? 0.9 {
+        didSet { Self.defaults.set(opacity, forKey: "jikkyoOpacity") }
+    }
+    /// 文字の大きさの倍率（0.5〜2）
+    @Published var fontScale = defaults.object(forKey: "jikkyoFontScale") as? Double ?? 1 {
+        didSet { Self.defaults.set(fontScale, forKey: "jikkyoFontScale") }
+    }
+    /// 流れるコメントが画面を横切る秒数（3〜8）
+    @Published var duration = defaults.object(forKey: "jikkyoDuration") as? Double ?? 4.5 {
+        didSet { Self.defaults.set(duration, forKey: "jikkyoDuration") }
+    }
+    /// コメントを出すのを遅らせる秒数（-10〜10、0.5 刻み）。投稿された時刻から数える
+    @Published var delay = defaults.object(forKey: "jikkyoDelay") as? Double ?? 0 {
+        didSet { Self.defaults.set(delay, forKey: "jikkyoDelay") }
+    }
+    @Published var showsFixed = defaults.object(forKey: "jikkyoShowsFixed") as? Bool ?? true {
+        didSet {
+            Self.defaults.set(showsFixed, forKey: "jikkyoShowsFixed")
+            if !showsFixed { stage.clear() }
+        }
+    }
+    /// NG ワード。1 行に 1 つ。本文にこれを含むコメントは出さない（英字の大小は区別しない）
+    @Published var ngWords = defaults.string(forKey: "jikkyoNGWords") ?? "" {
+        didSet {
+            Self.defaults.set(ngWords, forKey: "jikkyoNGWords")
+            ngList = Self.parseNG(ngWords)
+        }
+    }
+    /// 局 → jk の対応の上書き（JikkyoChannels.parseOverrides の形）
+    @Published var overrides = defaults.string(forKey: "jikkyoOverrides") ?? "" {
+        didSet {
+            Self.defaults.set(overrides, forKey: "jikkyoOverrides")
+            update()
+        }
+    }
+
+    @Published private(set) var state = State.idle
+    /// 見ている局（変わるとトグルの表示も変わるので公開する）
+    @Published private var channel: Channel?
+    /// 届いたコメントの数。描画を起こすのにも使う
+    @Published private(set) var received = 0
+
+    let stage = CommentStage()
+    private let client = JikkyoClient()
+    /// 今つないでいる jk
+    private var connectedJK: Int?
+    private var ngList: [String] = []
+
+    var appearance: JikkyoAppearance {
+        JikkyoAppearance(opacity: opacity, scale: fontScale, duration: duration, showsFixed: showsFixed)
+    }
+
+    /// 見ている局の jk。対応が無ければ nil
+    var currentJK: Int? { channel.flatMap { JikkyoChannels.jk(for: $0, overrides: overrides) } }
+
+    /// 見ている局に対応する実況チャンネルが無い（トグルを押せなくする）
+    var isUnavailable: Bool { channel != nil && currentJK == nil }
+
+    init() {
+        let startup = Startup(rawValue: Self.defaults.string(forKey: "jikkyoStartup") ?? "") ?? .last
+        switch startup {
+        case .last: enabled = Self.defaults.bool(forKey: "jikkyoEnabled")
+        case .on: enabled = true
+        case .off: enabled = false
+        }
+        ngList = Self.parseNG(ngWords)
+        client.onEvent = { [weak self] event in self?.handle(event) }
+    }
+
+    /// 見ている局が変わった（nil は停止・ファイルの再生）
+    func setChannel(_ channel: Channel?) {
+        guard channel?.channel != self.channel?.channel || channel?.name != self.channel?.name else { return }
+        self.channel = channel
+        update()
+    }
+
+    func toggle() {
+        enabled.toggle()
+    }
+
+    /// 状態に合わせて、つなぐ・切る・つなぎ替える
+    private func update() {
+        let jk = enabled ? currentJK : nil
+        let changed = jk != connectedJK
+        if changed {
+            client.stop()
+            stage.clear()
+            connectedJK = jk
+            if let jk {
+                Self.log("jk\(jk) へ接続")
+                client.start(jk: jk)
+            } else {
+                Self.log("切断")
+            }
+        }
+        if !enabled {
+            state = .off
+        } else if channel == nil {
+            state = .idle
+        } else if let jk {
+            if changed { state = .connecting(jk: jk) }
+        } else {
+            state = .unavailable
+        }
+    }
+
+    private func handle(_ event: JikkyoClient.Event) {
+        guard let jk = connectedJK else { return }
+        switch event {
+        case .connecting:
+            state = .connecting(jk: jk)
+        case .connected:
+            Self.log("jk\(jk) のコメントを受信開始")
+            state = .connected(jk: jk, viewers: nil)
+        case .statistics(let viewers, _):
+            if case .connected = state { state = .connected(jk: jk, viewers: viewers) }
+        case .retrying(let reason, let seconds):
+            Self.log("jk\(jk): \(reason)。\(seconds) 秒後につなぎ直す")
+            state = .retrying(jk: jk, reason: reason, seconds: seconds)
+        case .comment(let comment, let backlog):
+            // 過去のコメントは出さない
+            guard !backlog else { return }
+            received += 1
+            if Self.verbose { Self.log("コメント: \(comment.text)") }
+            let lowered = comment.text.lowercased()
+            guard !ngList.contains(where: { lowered.contains($0) }) else { return }
+            // 投稿された時刻 + 遅延で出す。届く前の時刻にはできないので、遅延が負のときは届いたらすぐ出す
+            let wait = max(0, comment.postedAt.timeIntervalSinceNow + delay)
+            stage.enqueue(comment, at: CommentStage.now() + min(wait, 15))
+        }
+    }
+
+    private static func parseNG(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 状態を短く。トグルのヘルプと設定に出す
+    var stateLabel: String {
+        if isUnavailable { return "実況: この局に対応する実況チャンネルが無い（設定の「実況」で割り当てられる）" }
+        return switch state {
+        case .off: "実況: オフ（押すとオン）"
+        case .idle: "実況: チャンネルを見ていない"
+        case .unavailable: "実況: この局に対応する実況チャンネルが無い（設定の「実況」で割り当てられる）"
+        case .connecting(let jk): "実況: jk\(jk) に接続中…"
+        case .connected(let jk, let viewers): "実況: jk\(jk) を受信中" + (viewers.map { "（\($0) 人）" } ?? "")
+        case .retrying(let jk, let reason, let seconds): "実況: jk\(jk) \(reason)。\(seconds) 秒後に再接続"
+        }
+    }
+
+    /// 環境変数 COAXPLAYER_JIKKYO_LOG=1 で、受け取ったコメントの本文も stderr に出す
+    static let verbose = ProcessInfo.processInfo.environment["COAXPLAYER_JIKKYO_LOG"] == "1"
+
+    static func log(_ line: String) {
+        FileHandle.standardError.write(Data("jikkyo: \(line)\n".utf8))
+    }
+}

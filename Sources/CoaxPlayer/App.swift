@@ -267,6 +267,7 @@ struct PlayerPage: View {
                 }
                 IconButton(symbol: model.subtitles ? "captions.bubble.fill" : "captions.bubble",
                            help: "字幕", active: model.subtitles) { model.toggleSubtitles() }
+                JikkyoToggle(jikkyo: model.jikkyo)
                 // 音量。ミュート（M でも切り替える）と、0〜100 のスライダー
                 IconButton(symbol: model.muted ? "speaker.slash.fill" : "speaker.wave.2",
                            help: model.muted ? "ミュート解除（M）" : "ミュート（M）", active: model.muted) { model.toggleMute() }
@@ -399,6 +400,12 @@ struct VideoArea: View {
                 VideoView(layer: model.player.layer)
                     .frame(width: video.width, height: video.height)
                     .offset(x: video.minX, y: video.minY)
+                // 実況のコメント。映像の上、字幕の下に重ねる
+                if model.jikkyo.enabled {
+                    JikkyoLayer(jikkyo: model.jikkyo)
+                        .frame(width: video.width, height: video.height)
+                        .offset(x: video.minX, y: video.minY)
+                }
                 if model.subtitles, let caption = model.caption {
                     let rect = captionRect(caption, video: video)
                     CaptionView(image: caption.image)
@@ -454,6 +461,32 @@ struct VideoArea: View {
         let sy = video.height / caption.frame.height
         return CGRect(x: video.minX + caption.rect.minX * sx, y: video.minY + caption.rect.minY * sy,
                       width: caption.rect.width * sx, height: caption.rect.height * sy)
+    }
+}
+
+/// プレイヤー画面の「実況」のトグル。対応する実況チャンネルが無い局では押せなくし、理由をヘルプに出す
+struct JikkyoToggle: View {
+    @ObservedObject var jikkyo: JikkyoModel
+
+    var body: some View {
+        let unavailable = jikkyo.isUnavailable
+        IconButton(symbol: "", title: "実況", help: jikkyo.stateLabel, active: jikkyo.enabled && !unavailable) {
+            jikkyo.toggle()
+        }
+        .disabled(unavailable)
+        .opacity(unavailable ? 0.35 : 1)
+        // 押せないボタンにはヘルプが出ないことがあるので、外側にも付ける
+        .help(jikkyo.stateLabel)
+    }
+}
+
+/// 実況のコメントを映像の上に描く。コメントが届くたびに描画を続ける
+struct JikkyoLayer: View {
+    @ObservedObject var jikkyo: JikkyoModel
+
+    var body: some View {
+        CommentOverlayView(stage: jikkyo.stage, appearance: jikkyo.appearance, revision: jikkyo.received)
+            .allowsHitTesting(false)
     }
 }
 
@@ -704,6 +737,10 @@ struct SettingsView: View {
                 ReservationList(store: model.reservations)
             }
             .tabItem { Label("予約", systemImage: "clock") }
+            page {
+                JikkyoSettings(jikkyo: model.jikkyo)
+            }
+            .tabItem { Label("実況", systemImage: "text.bubble") }
         }
         .frame(width: 520, height: 520)
     }
@@ -728,6 +765,73 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.decoderSetting = url.path
+    }
+}
+
+/// 設定画面の「実況」タブ。表示の見た目、遅れ、NG ワード、局の割り当て
+struct JikkyoSettings: View {
+    @ObservedObject var jikkyo: JikkyoModel
+
+    var body: some View {
+        Section("ニコニコ実況") {
+            Toggle("コメントを表示する", isOn: $jikkyo.enabled)
+            Picker("起動したとき", selection: $jikkyo.startup) {
+                ForEach(JikkyoModel.Startup.allCases) { Text($0.label).tag($0) }
+            }
+            Text(jikkyo.stateLabel)
+                .foregroundStyle(.secondary)
+            Text("NX-Jikkyo（nx-jikkyo.tsukumijima.net）から、見ている局の実況コメントを受け取って映像の上に流す。受信だけで投稿はしない。プレイヤー画面の「実況」でもオン・オフを切り替えられる。個人が運営する非公式のサービスなので、つながらないときはコメントが出ないだけで、視聴と録画には関わらない。実況は関東の放送が基準")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Section("表示") {
+            LabeledContent("透明度") {
+                HStack {
+                    Slider(value: $jikkyo.opacity, in: 0.1...1)
+                    Text("\(Int((jikkyo.opacity * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
+                }
+            }
+            LabeledContent("文字の大きさ") {
+                HStack {
+                    Slider(value: $jikkyo.fontScale, in: 0.5...2, step: 0.1)
+                    Text("\(Int((jikkyo.fontScale * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
+                }
+            }
+            LabeledContent("流れる速さ") {
+                HStack {
+                    Slider(value: $jikkyo.duration, in: 3...8, step: 0.5)
+                    Text(String(format: "%.1f 秒", jikkyo.duration)).monospacedDigit().frame(width: 52, alignment: .trailing)
+                }
+            }
+            Text("流れる速さは、コメントが映像の幅を横切る秒数（小さいほど速い）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Toggle("上・下の固定コメントを表示する", isOn: $jikkyo.showsFixed)
+        }
+        Section("遅れの調整") {
+            Stepper(value: $jikkyo.delay, in: -10...10, step: 0.5) {
+                Text(String(format: "%+.1f 秒", jikkyo.delay)).monospacedDigit()
+            }
+            Text("コメントを出す時刻を、投稿された時刻からずらす。映像がコメントより遅れているときは + にする。コメントは届く前には出せないので、- にしても届いたときに出す")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Section("NG ワード") {
+            TextEditor(text: $jikkyo.ngWords)
+                .font(.system(.body, design: .monospaced))
+                .frame(height: 80)
+            Text("1 行に 1 つ。本文にこれを含むコメントは出さない（英字の大文字・小文字は区別しない）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Section("局の割り当て") {
+            TextEditor(text: $jikkyo.overrides)
+                .font(.system(.body, design: .monospaced))
+                .frame(height: 60)
+            Text("1 行に「物理チャンネルか局名の一部 = jk の番号」（例: 27 = jk1、群馬テレビ = jk10）。既定の対応（NHK 総合 jk1、E テレ jk2、日テレ jk4、テレ朝 jk5、TBS jk6、テレ東 jk7、フジ jk8、TOKYO MX jk9、テレ玉 jk10、tvk jk11、チバテレ jk12）より先に見る")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
