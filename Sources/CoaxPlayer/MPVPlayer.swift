@@ -102,6 +102,9 @@ final class MPVPlayer {
         }, Unmanaged.passUnretained(self).toOpaque())
 
         check(mpv_hook_add(mpv, 0, "on_preloaded", 0), "mpv_hook_add")
+        // ワンセグのトラックがあるかを知るため、トラックの数の変化を受ける。ワンセグの PMT は間隔が長く、
+        // 解析（on_preloaded）の後でトラックが増えることがある
+        check(mpv_observe_property(mpv, 0, "track-list/count", MPV_FORMAT_INT64), "mpv_observe_property")
 
         let thread = Thread { [weak self] in self?.eventLoop() }
         thread.name = "mpv.events"
@@ -333,6 +336,8 @@ final class MPVPlayer {
                     selectTracks()
                     mpv_hook_continue(mpv, hook.id)
                 }
+            case MPV_EVENT_PROPERTY_CHANGE:
+                updateOneSegAvailability()
             case MPV_EVENT_FILE_LOADED:
                 if debug { log("file-loaded") }
                 renderQueue.async { if self.blanked { self.awaitingReconfig = true } }
@@ -395,6 +400,27 @@ final class MPVPlayer {
             selectTracks()
         }
     }
+    /// 今の映像にワンセグ（H.264）のトラックがあるかが変わったとき。メインスレッドで呼ぶ
+    var onOneSegAvailable: ((Bool) -> Void)?
+    /// 最後に知らせたワンセグの有無（イベントスレッドでのみ触る）
+    private var oneSegAvailable = false
+
+    /// トラックの数が変わったら、ワンセグの有無を確かめて知らせる。ワンセグを選んでいるのに、
+    /// 解析の後でワンセグのトラックが見つかったときは、そこで選び直す（イベントスレッドで呼ぶ）
+    private func updateOneSegAvailability() {
+        let count = int64Property("track-list/count") ?? 0
+        let available = (0..<count).contains { n in
+            stringProperty("track-list/\(n)/type") == "video" && stringProperty("track-list/\(n)/codec") == "h264"
+        }
+        guard available != oneSegAvailable else { return }
+        oneSegAvailable = available
+        if debug { log("ワンセグのトラック: \(available ? "あり" : "なし")") }
+        if available, trackLock.withLock({ oneSeg }), stringProperty("current-tracks/video/codec") != "h264" {
+            selectTracks()
+        }
+        DispatchQueue.main.async { [weak self] in self?.onOneSegAvailable?(available) }
+    }
+
     // イベントスレッド（on_preloaded）とメインスレッドの両方から読むので、ロックで守る
     private let trackLock = NSLock()
     private var oneSeg = false
@@ -427,6 +453,15 @@ final class MPVPlayer {
         let audio = tracks.first { $0.type == "audio" && $0.program != nil && $0.program == video.program }
         _ = mpv_set_property_string(mpv, "aid", audio.map { String($0.id) } ?? "auto")
         if debug { log("映像を選ぶ: vid=\(video.id) codec=\(video.codec) program=\(video.program ?? -1)") }
+    }
+
+    /// 動作確認用。再生中の映像のトラック・コーデック・大きさ
+    func videoSummary() -> String {
+        let id = stringProperty("vid") ?? "-"
+        let codec = stringProperty("current-tracks/video/codec") ?? "-"
+        let w = stringProperty("video-params/w") ?? "-", h = stringProperty("video-params/h") ?? "-"
+        let aid = stringProperty("aid") ?? "-", acodec = stringProperty("current-tracks/audio/codec") ?? "-"
+        return "vid=\(id) \(codec) \(w)x\(h) aid=\(aid) \(acodec)"
     }
 
     private func stringProperty(_ name: String) -> String? {

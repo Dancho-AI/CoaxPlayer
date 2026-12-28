@@ -269,6 +269,15 @@ struct PlayerPage: View {
                 IconButton(symbol: model.subtitles ? "captions.bubble.fill" : "captions.bubble",
                            help: "字幕", active: model.subtitles) { model.toggleSubtitles() }
                 JikkyoToggle(jikkyo: model.jikkyo)
+                // デコーダーを通していないときはワンセグしか見られないので、点けたままにして押せなくする。
+                // ワンセグのトラックが無い局（と再生していないとき）も押せなくする。そのときはオンにしていてもフルセグを
+                // 映すので、枠だけにする（オンの設定は保ち、ワンセグがある局ではワンセグになる）
+                let oneSeg = model.oneSegOnly || (model.oneSeg && model.oneSegAvailable)
+                IconButton(symbol: oneSeg ? "1.square.fill" : "1.square",
+                           help: !model.oneSegAvailable ? "ワンセグ（この映像にはワンセグがありません）"
+                               : model.oneSegOnly ? "ワンセグ（フルセグには外部デコーダーとカードが要る）" : "ワンセグ",
+                           active: oneSeg) { model.toggleOneSeg() }
+                    .disabled(model.oneSegOnly || !model.oneSegAvailable)
                 // 音量。ミュート（M でも切り替える）と、0〜100 のスライダー
                 IconButton(symbol: model.muted ? "speaker.slash.fill" : "speaker.wave.2",
                            help: model.muted ? "ミュート解除（M）" : "ミュート（M）", active: model.muted) { model.toggleMute() }
@@ -278,12 +287,6 @@ struct PlayerPage: View {
                     .help("音量（上下の矢印）")
                 IconButton(symbol: "", title: model.dualMono.label,
                            help: "音声（主・副・主副）", active: model.dualMono != .main) { model.cycleDualMono() }
-                // デコーダーを通していないときはワンセグしか見られないので、点けたままにして押せなくする
-                let oneSeg = model.oneSeg || model.oneSegOnly
-                IconButton(symbol: oneSeg ? "1.square.fill" : "1.square",
-                           help: model.oneSegOnly ? "ワンセグ（フルセグには外部デコーダーとカードが要る）" : "ワンセグ",
-                           active: oneSeg) { model.toggleOneSeg() }
-                    .disabled(model.oneSegOnly)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

@@ -194,8 +194,13 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var subtitles = UserDefaults.standard.bool(forKey: "subtitles") {
         didSet { UserDefaults.standard.set(subtitles, forKey: "subtitles") }
     }
-    /// フルセグを再生できるときも、ワンセグを見る
-    @Published private(set) var oneSeg = false
+    /// フルセグを再生できるときも、ワンセグを見る。チャンネルを替えても保ち、次の起動でも使う。
+    /// 視聴だけの切り替えで、録画は中継の TS をそのまま書くので、常にフルセグも含む
+    @Published private(set) var oneSeg = UserDefaults.standard.bool(forKey: "oneSeg") {
+        didSet { UserDefaults.standard.set(oneSeg, forKey: "oneSeg") }
+    }
+    /// 今の映像にワンセグ（H.264）のトラックがある。無い局（ワンセグを流していない・受かっていない）ではボタンを押せなくする
+    @Published private(set) var oneSegAvailable = false
     /// 今の選局はデコーダーを通していないので、ワンセグしか見られない（フルセグはスクランブルがかかっている）
     @Published private(set) var oneSegOnly = false
     /// 今の字幕。消えているときは nil。表示しないときも描いておき、切り替えたらすぐ出す
@@ -250,6 +255,10 @@ final class PlayerModel: ObservableObject {
         self.config = config
         player = MPVPlayer(debug: config.debug)
         player.setVolume(volume)
+        player.prefersOneSeg = oneSeg
+        player.onOneSegAvailable = { [weak self] available in
+            MainActor.assumeIsolated { self?.oneSegAvailable = available }
+        }
         channels = (try? ScanFile.load(config.scanPath)) ?? []
         // init の中では didSet が呼ばれないので、ここで読む
         loadLogos()
