@@ -139,16 +139,18 @@ mpv には字幕を描かせず（`sid=no`）、アプリが別のレイヤー�
 
 ```
 -hide_banner -loglevel error -y -dual_mono_mode main -i <TS> -map <映像> -map <音声>
+-vf bwdif=mode=send_frame:parity=auto:deint=interlaced
 -c:v <h264_videotoolbox|hevc_videotoolbox> -b:v <ビットレート> [-tag:v hvc1]
 -c:a aac -b:a 128k -movflags +faststart <TS の拡張子を .mp4 にしたもの>
 ```
 
 1. `<映像>`・`<音声>` は「録画の変換」の `{video}`・`{audio}` と同じく、止めた時点で再生していたもの（`0:i:<PID>`。取れなければ `0:v:0`・`0:a:0`）
 2. ビットレートは画質で決める。H.264 は高画質 10M・標準 6M・省容量 3M、HEVC は 6M・3.5M・2M
-3. HEVC は QuickTime と Finder のプレビューで開けるよう `-tag:v hvc1` を付ける
-4. 変換は直列の DispatchQueue で 1 本ずつ行う。予約が続いて録画がいくつも終わっても、エンコーダーを取り合わない
-5. ffmpeg の終了コードが 0 で MP4 が空でなければ成功とする。設定で選んでいれば、そのときだけ TS を消す。失敗したら作りかけの MP4 を消し、TS を残して stderr に出す（ffmpeg のエラーもそのまま stderr に出る）
-6. `scripts/build-deps.sh` の ffmpeg は、必要なものだけを入れる構成なので、`--enable-encoder` に `h264_videotoolbox,hevc_videotoolbox` を足してある。古い `.deps` で組んだ ffmpeg にはこれが無く、変換は失敗する（TS は残る）
+3. 放送の 1080i をそのまま圧縮すると動く輪郭に縞が残るので、bwdif でインターレースを解除する。`send_frame` で 1 フレームから 1 フレームを作り、29.97p のままにする（60p にはしない）。`deint=interlaced` なので、インターレースの印が付いたフレームだけを解除し、プログレッシブの映像は手を加えずに通す。bwdif は CPU で動くが、変換の時間はほぼ変わらない（3 分の 1080i で約 17.7 秒、CPU 時間は約 2 割増える）
+4. HEVC は QuickTime と Finder のプレビューで開けるよう `-tag:v hvc1` を付ける
+5. 変換は直列の DispatchQueue で 1 本ずつ行う。予約が続いて録画がいくつも終わっても、エンコーダーを取り合わない
+6. ffmpeg の終了コードが 0 で MP4 が空でなければ成功とする。設定で選んでいれば、そのときだけ TS を消す。失敗したら作りかけの MP4 を消し、TS を残して stderr に出す（ffmpeg のエラーもそのまま stderr に出る）
+7. `scripts/build-deps.sh` の ffmpeg は、必要なものだけを入れる構成なので、`--enable-encoder` に `h264_videotoolbox,hevc_videotoolbox` を足してある。古い `.deps` で組んだ ffmpeg にはこれが無く、変換は失敗する（TS は残る）
 
 ## 予約録画
 

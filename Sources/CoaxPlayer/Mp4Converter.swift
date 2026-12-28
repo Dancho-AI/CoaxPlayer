@@ -65,6 +65,9 @@ struct Mp4Profile: Equatable {
             "-dual_mono_mode", "main",
             "-i", input.path,
             "-map", video, "-map", audio,
+            // 放送の 1080i は、そのまま圧縮すると動く輪郭に縞が残る。インターレースの印が付いた
+            // フレームだけを解除し、フレーム数は変えない（29.97p）
+            "-vf", "bwdif=mode=send_frame:parity=auto:deint=interlaced",
             "-c:v", codec.encoder, "-b:v", preset.bitrate(codec),
         ]
         // QuickTime・Finder のプレビューは hev1 のタグの HEVC を開けない
