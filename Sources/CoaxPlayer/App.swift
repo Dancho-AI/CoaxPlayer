@@ -481,12 +481,12 @@ struct JikkyoToggle: View {
     }
 }
 
-/// 実況のコメントを映像の上に描く。コメントが届くたびに描画を続ける
+/// 実況のコメントを映像の上に描く。コメントがある間だけ描き直しを続ける
 struct JikkyoLayer: View {
     @ObservedObject var jikkyo: JikkyoModel
 
     var body: some View {
-        CommentOverlayView(stage: jikkyo.stage, appearance: jikkyo.appearance, revision: jikkyo.received)
+        CommentOverlayView(stage: jikkyo.stage, appearance: jikkyo.appearance, revision: jikkyo.revision)
             .allowsHitTesting(false)
     }
 }

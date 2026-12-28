@@ -81,8 +81,10 @@ final class JikkyoModel: ObservableObject {
     @Published private(set) var state = State.idle
     /// 見ている局（変わるとトグルの表示も変わるので公開する）
     @Published private var channel: Channel?
-    /// 届いたコメントの数。描画を起こすのにも使う
-    @Published private(set) var received = 0
+    /// コメントが届いたときと、出し終わったときに増える。コメントの描き直しを起こす・止めるのに使う
+    @Published private(set) var revision = 0
+    /// 出し終わったら revision を増やすための待ち
+    private var idleCheck: Task<Void, Never>?
 
     let stage = CommentStage()
     private let client = JikkyoClient()
@@ -129,6 +131,7 @@ final class JikkyoModel: ObservableObject {
         if changed {
             client.stop()
             stage.clear()
+            scheduleIdleCheck()
             connectedJK = jk
             if let jk {
                 Self.log("jk\(jk) へ接続")
@@ -164,13 +167,31 @@ final class JikkyoModel: ObservableObject {
         case .comment(let comment, let backlog):
             // 過去のコメントは出さない
             guard !backlog else { return }
-            received += 1
             if Self.verbose { Self.log("コメント: \(comment.text)") }
             let lowered = comment.text.lowercased()
             guard !ngList.contains(where: { lowered.contains($0) }) else { return }
             // 投稿された時刻 + 遅延で出す。届く前の時刻にはできないので、遅延が負のときは届いたらすぐ出す
             let wait = max(0, comment.postedAt.timeIntervalSinceNow + delay)
             stage.enqueue(comment, at: CommentStage.now() + min(wait, 15))
+            revision += 1
+            scheduleIdleCheck()
+        }
+    }
+
+    /// 出すコメントがすべて出し終わったら revision を増やし、描き直しを止めさせる。
+    /// それまでに次のコメントが届けば、待ちを作り直す
+    private func scheduleIdleCheck() {
+        idleCheck?.cancel()
+        let wait = max(0.05, stage.busyUntil - CommentStage.now() + 0.05)
+        idleCheck = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            // 描くのが遅れて、まだ残っていることがある。そのときは待ち直す
+            if self.stage.isIdle(at: CommentStage.now()) {
+                self.revision += 1
+            } else {
+                self.scheduleIdleCheck()
+            }
         }
     }
 

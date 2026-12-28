@@ -110,7 +110,16 @@ final class CommentStage {
         pending.removeAll()
     }
 
-    var isIdle: Bool { active.isEmpty && pending.isEmpty }
+    /// 今あるコメントと待っているコメントを、すべて出し終わる時刻（このプロセスの起動からの秒）。何も無ければ 0
+    var busyUntil: TimeInterval {
+        // 待っているコメントは、流れるか固定かで長さが違うので、長いほうで見積もる
+        let longest = max(Self.fixedDuration, max(1, appearance.duration))
+        let lastPending = pending.last.map { $0.at + longest } ?? 0
+        return max(lastPending, active.map(\.end).max() ?? 0)
+    }
+
+    /// 出すコメントが無い（描き直しを止めてよい）
+    func isIdle(at now: TimeInterval) -> Bool { busyUntil <= now }
 
     /// 基準の文字の大きさ。映像の高さを約 13 行に分ける
     var baseFontSize: CGFloat { max(10, size.height / 13 / 1.2 * appearance.scale) }
@@ -237,14 +246,17 @@ final class CommentStage {
 struct CommentCanvas: View {
     let stage: CommentStage
     let appearance: JikkyoAppearance
-    /// コメントが届くたびに変わる。止まっている TimelineView を起こすのに使う
+    /// コメントが届いたときと出し終わったときに変わる。TimelineView を起こす・止めるのに使う
     let revision: Int
 
     var body: some View {
         GeometryReader { geometry in
-            // 出すコメントが無い間は止める（コメントが届くと revision が変わり、ここが評価し直される）
-            TimelineView(.animation(paused: stage.isIdle)) { _ in
+            // 出すコメントが無い間は止める（revision が変わると、ここが評価し直される）
+            TimelineView(.animation(paused: stage.isIdle(at: CommentStage.now()))) { timeline in
                 Canvas { gc, size in
+                    // timeline.date を読まないと、SwiftUI は Canvas が変わっていないとみなして描き直さない
+                    // （コメントが届いたときにしか描かれず、流れずに止まって見える）
+                    _ = timeline.date
                     let now = CommentStage.now()
                     stage.size = size
                     stage.appearance = appearance
