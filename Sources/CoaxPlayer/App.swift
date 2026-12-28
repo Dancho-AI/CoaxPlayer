@@ -717,7 +717,7 @@ struct SettingsView: View {
                         }
                         Toggle("変換できたら TS を消す", isOn: $model.mp4DeleteTS)
                     }
-                    Text("同梱の ffmpeg で、Mac のハードウェアエンコーダー（VideoToolbox）を使って圧縮する。音声は主音声だけを AAC にする。変換は 1 本ずつ順に行う。失敗したときは TS を残す。オンの間は下の「録画の変換」の引数は使わない")
+                    Text("同梱の ffmpeg で、Mac のハードウェアエンコーダー（VideoToolbox）を使って圧縮する。音声は主音声だけを AAC にする。変換は 1 本ずつ順に行う。失敗したときは TS を残す。「TS を消す」は、MP4 を開けて長さが TS と 5 秒以内で合うときだけ消す。オンの間は下の「録画の変換」の引数は使わない")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

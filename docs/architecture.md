@@ -156,8 +156,12 @@ mpv には字幕を描かせず（`sid=no`）、アプリが別のレイヤー�
 3. 放送の 1080i をそのまま圧縮すると動く輪郭に縞が残るので、bwdif でインターレースを解除する。`send_frame` で 1 フレームから 1 フレームを作り、29.97p のままにする（60p にはしない）。`deint=interlaced` なので、インターレースの印が付いたフレームだけを解除し、プログレッシブの映像は手を加えずに通す。bwdif は CPU で動くが、変換の時間はほぼ変わらない（3 分の 1080i で約 17.7 秒、CPU 時間は約 2 割増える）
 4. HEVC は QuickTime と Finder のプレビューで開けるよう `-tag:v hvc1` を付ける
 5. 変換は直列の DispatchQueue で 1 本ずつ行う。予約が続いて録画がいくつも終わっても、エンコーダーを取り合わない
-6. ffmpeg の終了コードが 0 で MP4 が空でなければ成功とする。設定で選んでいれば、そのときだけ TS を消す。失敗したら作りかけの MP4 を消し、TS を残して stderr に出す（ffmpeg のエラーもそのまま stderr に出る）
-7. `scripts/build-deps.sh` の ffmpeg は、必要なものだけを入れる構成なので、`--enable-encoder` に `h264_videotoolbox,hevc_videotoolbox` を足してある。古い `.deps` で組んだ ffmpeg にはこれが無く、変換は失敗する（TS は残る）
+6. ffmpeg の終了コードが 0 で MP4 が空でなければ成功とする。失敗したら作りかけの MP4 を消し、TS を残して stderr に出す（ffmpeg のエラーもそのまま stderr に出る）
+7. 「変換できたら TS を消す」がオン（最初の設定、`mp4DeleteTS`）なら、さらに次をすべて満たすときだけ、その変換の元の TS を消す。どれかを満たさなければ TS を残し、理由を stderr に出す。消したときはファイル名・大きさ・両方の長さを stderr に出す
+   - TS の長さが読める。同梱の ffmpeg は ffprobe を持たないので、`ffmpeg -i` の `Duration:` を読む（ffprobe の `format=duration` と同じ値）。stderr には局名が UTF-8 でないまま出るので、読めないバイトは置き換えて読む
+   - MP4 を AVFoundation で開け、再生でき、映像のトラックがあり、各トラックのサンプルの合計（`totalSampleDataLength`）がファイルの大きさに収まる。同梱の ffmpeg は MP4 を書けるが読めない（mov のデマルチプレクサーを入れていない）ので AVFoundation を使う。faststart の MP4 は目次が頭にあり、後ろが切れても長さは読めるので、サンプルの合計で切れていないかを見る
+   - 長さの差が 5 秒以内。TS の長さは EPG・データ放送などのストリームを含めた全体で、映像と音声だけの MP4 より 1〜2 秒長く出る（3 分の実録画で TS 182.12 秒、MP4 180.38 秒）。受信が途切れて途中が欠けた TS では、差は数十秒以上になる
+8. `scripts/build-deps.sh` の ffmpeg は、必要なものだけを入れる構成なので、`--enable-encoder` に `h264_videotoolbox,hevc_videotoolbox` を足してある。古い `.deps` で組んだ ffmpeg にはこれが無く、変換は失敗する（TS は残る）
 
 ## 予約録画
 

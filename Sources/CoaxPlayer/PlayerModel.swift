@@ -142,8 +142,8 @@ final class PlayerModel: ObservableObject {
     @Published var mp4Preset = Mp4Preset(rawValue: UserDefaults.standard.string(forKey: "mp4Preset") ?? "") ?? .standard {
         didSet { UserDefaults.standard.set(mp4Preset.rawValue, forKey: "mp4Preset") }
     }
-    /// MP4 にできたら TS を消す（失敗したときは残す）
-    @Published var mp4DeleteTS = UserDefaults.standard.bool(forKey: "mp4DeleteTS") {
+    /// MP4 にできたら TS を消す（失敗したとき、長さが合わないときは残す）。選んでいなければオン
+    @Published var mp4DeleteTS = UserDefaults.standard.object(forKey: "mp4DeleteTS") as? Bool ?? true {
         didSet { UserDefaults.standard.set(mp4DeleteTS, forKey: "mp4DeleteTS") }
     }
 
