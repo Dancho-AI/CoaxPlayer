@@ -4,8 +4,11 @@
 
 - `Sources/CMpv` — libmpv の system library target（`module.modulemap`。ヘッダーとライブラリの場所は `Package.swift` で `.deps/prefix` を指定）
 - `Sources/CAribCaption` — libaribcaption の system library target
-- `Sources/CoaxPlayer/App.swift` — SwiftUI の画面と AppDelegate（終了時の後始末）。視聴画面だけの 1 ページ（上にデバイスの状態とボタン、映像とその下のチャンネルと番組の行、下に受信状態の 1 行。番組表は映像に重ねる）。設定画面（チューナー・スキャン・表示・番組表・録画の 5 つのタブ）
-- `Sources/CoaxPlayer/PlayerModel.swift` — 起動引数、選局・停止、録画、スキャン、受信状態の保持
+- `Sources/CoaxPlayer/App.swift` — SwiftUI の画面と AppDelegate（終了時の後始末）。視聴画面だけの 1 ページ（上にデバイスの状態とボタン、映像とその下のチャンネルと番組の行、下に受信状態の 1 行。番組表は映像に重ねる）。設定画面（チューナー・スキャン・表示・番組表・録画・予約の 6 つのタブ）
+- `Sources/CoaxPlayer/PlayerModel.swift` — 起動引数、選局・停止、録画、予約録画の開始と終わり、スキャン、受信状態の保持
+- `Sources/CoaxPlayer/Reservation.swift` — 予約録画（`RecordingReservation`）と、その一覧の保持・保存（`ReservationStore`）
+- `Sources/CoaxPlayer/SharedRecordingState.swift` — 録画の状態をほかのアプリに知らせるファイル（`recording-state.json`）の書き出し
+- `Sources/CoaxPlayer/Mp4Converter.swift` — 録画の TS を VideoToolbox で MP4 にする引数と、1 本ずつ順に変換するキュー
 - `Sources/CoaxPlayer/MPVPlayer.swift` — libmpv の初期化、ソフトウェアレンダラでの描画、トラックの選択、イベント処理
 - `Sources/CoaxPlayer/Enhancer.swift` — 高精細化（ノイズ除去と超解像、macOS 26 以降）
 - `Sources/CoaxPlayer/PixUserland.swift` — PIX-DT295 を pix-userland で使うための、pixd と pix-ts の場所と引数、`pixd --list-json` の読み取り（[dt295.md](dt295.md)）
@@ -126,8 +129,73 @@ mpv には字幕を描かせず（`sid=no`）、アプリが別のレイヤー�
 ## 録画
 
 1. 録画中は、中継しているバイト列を `~/Movies/coax/日時_リモコンの番号_局名_番組名.ts` にも書く。受信したままの TS なので、字幕や番組情報も残る
-2. 止めたら、設定画面の「録画の変換」に引数があるときだけ、同梱の ffmpeg で変換する。`{video}`・`{audio}` は、止めた時点で再生していたもの（`current-tracks/video/src-id` と `audio/src-id`）を `0:i:<PID>` にして渡す（フルセグも届いているときに、再生していない方を選ばないため）。TS は残す。変換の進み具合と結果は画面に出さず、失敗したときだけ stderr に出す
+2. 止めたら、設定画面の「MP4 への自動変換」がオフで、「録画の変換」に引数があるときだけ、同梱の ffmpeg で変換する。`{video}`・`{audio}` は、止めた時点で再生していたもの（`current-tracks/video/src-id` と `audio/src-id`）を `0:i:<PID>` にして渡す（フルセグも届いているときに、再生していない方を選ばないため）。TS は残す。変換の進み具合と結果は画面に出さず、失敗したときだけ stderr に出す
 3. 録画中に MP4 を直接書かないのは、MP4 は最後に目次（moov）を書くので、途中で落ちると全体が読めなくなるため
+4. 録画を始めるのは、手動（録画のボタン、`--record`）も予約も `startRecording(to:...)` を通し、止めるのはすべて `finishRecording(_:)` を通す。録画の出所（`RecordingSource`。手動か、どの予約か）は `PlayerModel` が持つ
+
+### MP4 への自動変換
+
+設定画面の「録画」タブの「MP4 への自動変換」がオン（最初の設定）のときは、「録画の変換」の引数は使わず、次の引数を配列のまま同梱の ffmpeg に渡す（`Mp4Converter.swift`）。
+
+```
+-hide_banner -loglevel error -y -dual_mono_mode main -i <TS> -map <映像> -map <音声>
+-c:v <h264_videotoolbox|hevc_videotoolbox> -b:v <ビットレート> [-tag:v hvc1]
+-c:a aac -b:a 128k -movflags +faststart <TS の拡張子を .mp4 にしたもの>
+```
+
+1. `<映像>`・`<音声>` は「録画の変換」の `{video}`・`{audio}` と同じく、止めた時点で再生していたもの（`0:i:<PID>`。取れなければ `0:v:0`・`0:a:0`）
+2. ビットレートは画質で決める。H.264 は高画質 10M・標準 6M・省容量 3M、HEVC は 6M・3.5M・2M
+3. HEVC は QuickTime と Finder のプレビューで開けるよう `-tag:v hvc1` を付ける
+4. 変換は直列の DispatchQueue で 1 本ずつ行う。予約が続いて録画がいくつも終わっても、エンコーダーを取り合わない
+5. ffmpeg の終了コードが 0 で MP4 が空でなければ成功とする。設定で選んでいれば、そのときだけ TS を消す。失敗したら作りかけの MP4 を消し、TS を残して stderr に出す（ffmpeg のエラーもそのまま stderr に出る）
+6. `scripts/build-deps.sh` の ffmpeg は、必要なものだけを入れる構成なので、`--enable-encoder` に `h264_videotoolbox,hevc_videotoolbox` を足してある。古い `.deps` で組んだ ffmpeg にはこれが無く、変換は失敗する（TS は残る）
+
+## 予約録画
+
+番組表の番組を右クリックして予約する（`GuideView.swift` の `GuideCell` の contextMenu）。始まっている番組は予約できない。予約は `RecordingReservation`（物理チャンネル・局名・番号・サービス ID・番組 ID・番組名・開始・終わり・状態・録画したファイル・失敗の理由）として、`~/Library/Application Support/CoaxPlayer/reservations.json` に保存する（`ReservationStore`。一時ファイルに書いてから置き換える）。
+
+1. 終わりは予約した時点の番組表の長さで決める（長さの無い番組は 1 時間）。あとから番組表が変わっても動かさない
+2. 状態は scheduled（予約中）・recording（録画中）・completed（完了）・failed（失敗）・cancelled（取消）。取り消しは cancelled にして残し、終わったものは利用者が設定画面の「予約」タブで消すまで残す
+3. アプリが動いている間だけ実行する（launchd などは使わない）。`PlayerModel` が 2 秒ごとのタイマーで予約を確かめる
+
+開始時刻を過ぎた scheduled の予約は次のように始める。
+
+1. 手動で録画していれば割り込まず、その予約を failed（手動録画中）にする。スキャン中も failed にする
+2. ほかの予約を録画中なら failed にする。ただし、前の予約が延長（番組の終わりから 60 秒）の間なら、前の録画を completed にして止め、次の予約を始める（同じ局の続けての番組で、後の番組の頭を落とさないため）
+3. 見ている局が予約の局でなければ `play` で切り替え、画面下の行にその旨を出す（ファイルの再生中も切り替える）
+4. 予約の局の中継（`StreamTee`）ができたら録画を始める。選局には数秒かかるので、開始時刻から 30 秒の間は試し続け、それでも始められなければ failed にする。同時に始まる予約が複数あれば、開始・予約の早いものを先にし、ほかは待たせる
+5. ファイル名は手動の録画と同じ形で、日時は番組の開始時刻、番組名は予約した番組名にする。同じ名前があれば `_2` などを付ける
+
+番組の終わりの 60 秒後に録画を止め（`finishRecording(.scheduled)`）、completed にする。止めたあとの変換は手動の録画と同じ。
+
+録画中の予約は、止まり方で状態を決める。
+
+- 録画のボタンで止めたら cancelled（理由を残す）。アプリを終了したら failed
+- 選局し直し（映像が出ないときの選び直し、デコーダーが終わったときのワンセグへの切り替え、coax の終了など）で止まったら、予定の時間内なら recording のまま続きを待つ。同じ局の中継ができたら、`_2`・`_3` を付けた続きのファイルに書く。10 秒たっても選局されなければ予約の局を選び直し、60 秒たっても再開できなければ failed にする。ほかの局に切り替えられたら failed にする（そこまでのファイルは残す）
+
+起動したときは、開始時刻（から 30 秒）を過ぎた scheduled を failed（取り逃し）に、recording のまま残っていたもの（落ちたとき）を failed にする。
+
+## 共有の録画の状態
+
+ほかのアプリ（RemoTV）がチューナーの競合を避けられるよう、録画を始めたときと止めたときに `~/Library/Application Support/TorneShared/recording-state.json` を書く（`SharedRecordingState.swift`）。書き出しは `startRecording(to:...)` と `finishRecording(_:)`（と予約を終えるところ）にまとめてある。
+
+```json
+{
+  "recording": true,
+  "channel": { "physical": "27", "name": "ＮＨＫ総合１・東京" },
+  "program": { "title": "番組名", "startedAt": "2026-12-28T21:00:00+09:00", "plannedEndAt": "2026-12-28T22:01:00+09:00" },
+  "source": "reservation",
+  "filePath": "/Users/.../Movies/coax/2026-12-28_2100_1_ＮＨＫ総合１・東京_番組名.ts",
+  "updatedAt": "2026-12-28T21:00:02+09:00"
+}
+```
+
+1. `physical` は `Channel.channel` のまま（`27` や `C13`）。日時は日本時間の ISO 8601
+2. `plannedEndAt` は手動の録画では null、予約では番組の終わり + 60 秒。`program.title` は、手動の録画で番組名が分からなければ null
+3. 止めたら `recording` を false にし、`channel`・`program`・`source`・`filePath` を null にする（ファイルは消さない）
+4. 予約の録画が選局し直しで途切れて続きを待つ間は、録画中のままにしておく（その間にほかのアプリにチューナーを使わせない）。続きを書き始めたら `filePath` を続きのファイルに書き直す（`startedAt` は番組の開始時刻のまま）
+5. 一時ファイルに書いてからリネームする。書けなくても録画は止めず、stderr に出す
+6. 起動したとき、ファイルが録画中のまま残っていれば（前回落ちたとき）false に書き直す
 
 ## 実装上の制限
 
