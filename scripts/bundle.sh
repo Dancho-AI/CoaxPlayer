@@ -15,7 +15,9 @@ LIB_REAL=$(cd "$LIB" && pwd -P)
 APP=$ROOT/dist/CoaxPlayer.app
 NAME=CoaxPlayer
 # アプリの版。変えるときは CHANGELOG.md もそろえる（release.sh もここから読む）
-VERSION=1.3.0
+VERSION=1.3.0-fork.5
+# CFBundleVersion（数字と . だけ）。フォーク版は 1.3.0.<fork の番号> にする
+BUILD_VERSION=1.3.0.5
 
 cd "$ROOT"
 swift build -c release --product "$NAME"
@@ -80,7 +82,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>CoaxPlayer</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD_VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
