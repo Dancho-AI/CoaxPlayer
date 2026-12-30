@@ -73,11 +73,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return handled ? nil : event
             }
-            if event.keyCode == 123 || event.keyCode == 124 {  // 左・右の矢印で前・次のチャンネルへ
+            if event.keyCode == 123 || event.keyCode == 124 {  // 左・右の矢印で前・次のチャンネルへ（録画の再生中は 10 秒戻る・30 秒進む）
                 let offset = event.keyCode == 124 ? 1 : -1
                 let handled = MainActor.assumeIsolated {
+                    if self.model.playback != nil {
+                        self.model.seekPlayback(by: offset > 0 ? 30 : -10)
+                        return true
+                    }
                     guard self.model.current != nil else { return false }
                     self.model.switchChannel(by: offset)
+                    return true
+                }
+                return handled ? nil : event
+            }
+            if event.keyCode == 49 {  // スペースで録画の再生を一時停止・再開
+                let handled = MainActor.assumeIsolated {
+                    guard self.model.playback != nil else { return false }
+                    self.model.togglePause()
                     return true
                 }
                 return handled ? nil : event
@@ -254,6 +266,7 @@ struct PlayerPage: View {
                 }
                 .disabled(model.device == .checking || model.scanning)
                 Spacer()
+                IconButton(symbol: "film", help: "録画一覧", active: model.showsRecordings) { model.showsRecordings.toggle() }
                 if !model.channels.isEmpty {
                     IconButton(symbol: "calendar", help: "番組表（G）", active: model.showsGuide) { model.showsGuide.toggle() }
                 }
@@ -268,16 +281,20 @@ struct PlayerPage: View {
                 }
                 IconButton(symbol: model.subtitles ? "captions.bubble.fill" : "captions.bubble",
                            help: "字幕", active: model.subtitles) { model.toggleSubtitles() }
-                JikkyoToggle(jikkyo: model.jikkyo)
+                // 録画には実況とワンセグの切り替えに使うものが無いので、再生中は押せなくする
+                JikkyoToggle(jikkyo: model.jikkyo, playingRecording: model.playback != nil)
                 // デコーダーを通していないときはワンセグしか見られないので、点けたままにして押せなくする。
                 // ワンセグのトラックが無い局（と再生していないとき）も押せなくする。そのときはオンにしていてもフルセグを
                 // 映すので、枠だけにする（オンの設定は保ち、ワンセグがある局ではワンセグになる）
-                let oneSeg = model.oneSegOnly || (model.oneSeg && model.oneSegAvailable)
-                IconButton(symbol: oneSeg ? "1.square.fill" : "1.square",
-                           help: !model.oneSegAvailable ? "ワンセグ（この映像にはワンセグがありません）"
-                               : model.oneSegOnly ? "ワンセグ（フルセグには外部デコーダーとカードが要る）" : "ワンセグ",
-                           active: oneSeg) { model.toggleOneSeg() }
-                    .disabled(model.oneSegOnly || !model.oneSegAvailable)
+                let inPlayback = model.playback != nil
+                let oneSeg = !inPlayback && (model.oneSegOnly || (model.oneSeg && model.oneSegAvailable))
+                let oneSegHelp = inPlayback ? "ワンセグ（録画の再生中は使えません）"
+                    : !model.oneSegAvailable ? "ワンセグ（この映像にはワンセグがありません）"
+                    : model.oneSegOnly ? "ワンセグ（フルセグには外部デコーダーとカードが要る）" : "ワンセグ"
+                IconButton(symbol: oneSeg ? "1.square.fill" : "1.square", help: oneSegHelp, active: oneSeg) { model.toggleOneSeg() }
+                    .disabled(inPlayback || model.oneSegOnly || !model.oneSegAvailable)
+                    .opacity(inPlayback ? 0.35 : 1)
+                    .help(oneSegHelp)
                 // 音量。ミュート（M でも切り替える）と、0〜100 のスライダー
                 IconButton(symbol: model.muted ? "speaker.slash.fill" : "speaker.wave.2",
                            help: model.muted ? "ミュート解除（M）" : "ミュート（M）", active: model.muted) { model.toggleMute() }
@@ -332,6 +349,15 @@ struct PlayerPage: View {
                         }
                     }
                 }
+                // 録画の一覧は映像の全体に半透明で重ねる
+                .overlay {
+                    if model.showsRecordings {
+                        RecordingListPage(model: model, library: model.recordings)
+                    }
+                }
+            if model.playback != nil {
+                PlaybackBar(model: model, clock: model.clock)
+            }
         }
     }
 }
@@ -430,7 +456,7 @@ struct VideoArea: View {
                         } else {
                             Text(playing).font(.system(size: 22, weight: .semibold))
                         }
-                        Text(model.nowProgram ?? "").font(.system(size: 19)).lineLimit(1).truncationMode(.tail)
+                        Text(model.playback?.subtitle ?? model.nowProgram ?? "").font(.system(size: 19)).lineLimit(1).truncationMode(.tail)
                     }
                     .padding(.horizontal, 8)
                     .frame(width: video.width, height: Self.infoHeight, alignment: .leading)
@@ -471,16 +497,19 @@ struct VideoArea: View {
 /// プレイヤー画面の「実況」のトグル。対応する実況チャンネルが無い局では押せなくし、理由をヘルプに出す
 struct JikkyoToggle: View {
     @ObservedObject var jikkyo: JikkyoModel
+    /// 録画の再生中。録画には実況が無いので押せなくする（オン・オフの設定はそのまま）
+    var playingRecording = false
 
     var body: some View {
-        let unavailable = jikkyo.isUnavailable
-        IconButton(symbol: "", title: "実況", help: jikkyo.stateLabel, active: jikkyo.enabled && !unavailable) {
+        let unavailable = jikkyo.isUnavailable || playingRecording
+        let help = playingRecording ? "実況（録画の再生中は使えません）" : jikkyo.stateLabel
+        IconButton(symbol: "", title: "実況", help: help, active: jikkyo.enabled && !unavailable) {
             jikkyo.toggle()
         }
         .disabled(unavailable)
         .opacity(unavailable ? 0.35 : 1)
         // 押せないボタンにはヘルプが出ないことがあるので、外側にも付ける
-        .help(jikkyo.stateLabel)
+        .help(help)
     }
 }
 

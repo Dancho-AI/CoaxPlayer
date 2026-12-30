@@ -9,6 +9,7 @@
 - `Sources/CoaxPlayer/Reservation.swift` — 予約録画（`RecordingReservation`）と、その一覧の保持・保存（`ReservationStore`）
 - `Sources/CoaxPlayer/SharedRecordingState.swift` — 録画の状態をほかのアプリに知らせるファイル（`recording-state.json`）の書き出し
 - `Sources/CoaxPlayer/Mp4Converter.swift` — 録画の TS を VideoToolbox で MP4 にする引数と、1 本ずつ順に変換するキュー
+- `Sources/CoaxPlayer/Recordings.swift` — 録画一覧（`RecordingLibrary`。`~/Movies/coax/` を読んで .ts と .mp4 をまとめ、長さを測る）、一覧の画面（`RecordingListPage`）、再生中の操作の行（`PlaybackBar`）と再生位置（`PlaybackClock`）
 - `Sources/CoaxPlayer/MPVPlayer.swift` — libmpv の初期化、ソフトウェアレンダラでの描画、トラックの選択、イベント処理
 - `Sources/CoaxPlayer/Enhancer.swift` — 高精細化（ノイズ除去と超解像、macOS 26 以降）
 - `Sources/CoaxPlayer/PixUserland.swift` — PIX-DT295 を pix-userland で使うための、pixd と pix-ts の場所と引数、`pixd --list-json` の読み取り（[dt295.md](dt295.md)）
@@ -159,9 +160,31 @@ mpv には字幕を描かせず（`sid=no`）、アプリが別のレイヤー�
 6. ffmpeg の終了コードが 0 で MP4 が空でなければ成功とする。失敗したら作りかけの MP4 を消し、TS を残して stderr に出す（ffmpeg のエラーもそのまま stderr に出る）
 7. 「変換できたら TS を消す」がオン（最初の設定、`mp4DeleteTS`）なら、さらに次をすべて満たすときだけ、その変換の元の TS を消す。どれかを満たさなければ TS を残し、理由を stderr に出す。消したときはファイル名・大きさ・両方の長さを stderr に出す
    - TS の長さが読める。同梱の ffmpeg は ffprobe を持たないので、`ffmpeg -i` の `Duration:` を読む（ffprobe の `format=duration` と同じ値）。stderr には局名が UTF-8 でないまま出るので、読めないバイトは置き換えて読む
-   - MP4 を AVFoundation で開け、再生でき、映像のトラックがあり、各トラックのサンプルの合計（`totalSampleDataLength`）がファイルの大きさに収まる。同梱の ffmpeg は MP4 を書けるが読めない（mov のデマルチプレクサーを入れていない）ので AVFoundation を使う。faststart の MP4 は目次が頭にあり、後ろが切れても長さは読めるので、サンプルの合計で切れていないかを見る
+   - MP4 を AVFoundation で開け、再生でき、映像のトラックがあり、各トラックのサンプルの合計（`totalSampleDataLength`）がファイルの大きさに収まる。AVFoundation で開けることで、Finder・QuickTime で開けることも確かめる。faststart の MP4 は目次が頭にあり、後ろが切れても長さは読めるので、サンプルの合計で切れていないかを見る
    - 長さの差が 5 秒以内。TS の長さは EPG・データ放送などのストリームを含めた全体で、映像と音声だけの MP4 より 1〜2 秒長く出る（3 分の実録画で TS 182.12 秒、MP4 180.38 秒）。受信が途切れて途中が欠けた TS では、差は数十秒以上になる
 8. `scripts/build-deps.sh` の ffmpeg は、必要なものだけを入れる構成なので、`--enable-encoder` に `h264_videotoolbox,hevc_videotoolbox` を足してある。古い `.deps` で組んだ ffmpeg にはこれが無く、変換は失敗する（TS は残る）
+
+## 録画一覧と再生
+
+視聴画面の「録画一覧」で、`RecordingListPage` を映像の上に重ねる（`PlayerModel.showsRecordings`。番組表とは同時に出さない）。
+
+1. 開くたびに `RecordingLibrary.refresh()` で `~/Movies/coax/` を読み直す。読み込みと長さの測定は直列の DispatchQueue で行い、画面を止めない。拡張子を除いたパスが同じ `.ts` と `.mp4` は 1 件（`RecordingItem`）にまとめる。並びはファイル名の日時の新しい順
+2. 日時・局名・番組名はファイル名を `_` で 5 つまでに分けて読む（`yyyy-MM-dd`・`HHmm`・番号・局名・残りが番組名）。読めなければファイル名と作成日時を使う
+3. 長さは再生に使うファイルで測る。MP4 は AVFoundation の `duration`、TS は `ffmpeg -i` の `Duration:`（`Mp4ConvertQueue.duration(of:)`。AVFoundation は TS を開けず、同梱の ffmpeg は ffprobe を持たない）。測った長さは、パスごとに大きさと更新日時が同じ間だけ使い回す
+4. 再生に使うのは MP4（無ければ TS）。ただし `Mp4ConvertQueue` が変換を待っている・変換中の TS（`isConverting`）があれば、作りかけの MP4 は使わず TS を使う
+5. 消せないのは、録画中（`PlayerModel.recording` か、`recording-state.json` の `filePath` が同じ。後者は読むだけ）と変換中のもの。消すときは `FileManager.trashItem` でゴミ箱に入れる（数秒かかることがあるので裏のスレッドで行う）
+
+再生（`PlayerModel.playRecording(_:)`）は次の順に行う。
+
+1. 録画中（`recording`）、予約の録画が途切れて続きを待っているとき（`activeReservationID`）、予約の選局を待っているとき、スキャン中は再生しない。`stop()` は録画も止めるため
+2. `stop()` でライブを止めてチューナーを放し、`player.prefersOneSeg` を false にする（録画の TS にワンセグがあってもフルセグを映す）
+3. mpv に `loadfile <path> replace -1 rebase-start-time=yes,vd-lavc-threads=0` で渡す。ライブ向けの `rebase-start-time=no`（字幕の PTS と比べるため）と、low-latency のプロファイルの 1 スレッドのデコードを、このファイルの間だけ戻す。これで `time-pos` は 0 から始まり、`seek <秒> absolute` がそのまま使える
+4. 0.25 秒ごとに `time-pos`・`duration`・`pause` を読んで `PlaybackClock` に入れる（シークバーだけがこれを見るので、画面全体は描き直さない）。シークバーはドラッグ中は `absolute+keyframes`、離したときは `absolute+exact` で移る
+5. mpv の END_FILE が「ストリーム終了」かエラーなら、再生をやめて録画一覧に戻る。ライブを止めた直後に前の中継の END_FILE が届くことがあるので、録画の START_FILE が届くまでの END_FILE は無視する。8 秒経っても mpv の `path` が録画にならなければ、開けなかったとして一覧に戻る
+
+`stop()` は再生の後始末（`endPlayback()`）も行う。一時停止を解き、`prefersOneSeg` を視聴の設定に戻す。「ライブに戻る」は `stop()` のあと `watchLast()` で最後に見ていた局を選ぶ。予約録画の開始時刻には、ファイルの再生と同じく `play` で予約の局へ切り替える。
+
+同梱の FFmpeg（libmpv も使う）に、MP4 を読む `mov` のデマルチプレクサーと、HEVC のデコーダー・パーサーを入れてある（`scripts/build-deps.sh`）。古い `.deps` で組んだものでは、MP4 は「unrecognized file format」で開けない（一覧に戻って理由を出す）。
 
 ## 予約録画
 

@@ -86,9 +86,19 @@ final class Mp4ConvertQueue: @unchecked Sendable {
     /// ts を変換する。失敗したら TS を残し、作りかけの MP4 を消して stderr に出す。
     /// deleteTS なら、MP4 の長さが TS とほぼ同じことを確かめてから TS だけを消す
     func enqueue(_ ts: URL, profile: Mp4Profile, video: String, audio: String) {
+        pendingLock.withLock { _ = pending.insert(ts.standardizedFileURL.path) }
         queue.async {
             Self.run(ts, profile: profile, video: video, audio: audio)
+            self.pendingLock.withLock { _ = self.pending.remove(ts.standardizedFileURL.path) }
         }
+    }
+
+    /// 変換を待っている・変換中の TS のパス。録画の一覧で、作りかけの MP4 を再生したり、TS を消したりしないために見る
+    private var pending: Set<String> = []
+    private let pendingLock = NSLock()
+
+    func isConverting(_ ts: URL) -> Bool {
+        pendingLock.withLock { pending.contains(ts.standardizedFileURL.path) }
     }
 
     static func run(_ ts: URL, profile: Mp4Profile, video: String, audio: String) {
@@ -158,8 +168,8 @@ final class Mp4ConvertQueue: @unchecked Sendable {
         return parts[0] * 3600 + parts[1] * 60 + parts[2]
     }
 
-    /// MP4 の長さ（秒）。同梱の ffmpeg は MP4 を読めない（書き出しだけ入れてある）ので、AVFoundation で開く。
-    /// 開けない、映像のトラックが無い、再生できない、後ろが切れているときは nil。Finder・QuickTime で開けることも、これで確かめる
+    /// MP4 の長さ（秒）。AVFoundation で開く（Finder・QuickTime で開けることも、これで確かめる）。
+    /// 開けない、映像のトラックが無い、再生できない、後ろが切れているときは nil
     static func mp4Duration(of url: URL) -> Double? {
         let semaphore = DispatchSemaphore(value: 0)
         let box = DurationBox()

@@ -37,6 +37,8 @@ final class MPVPlayer {
 
     /// 再生の終了（EOF・エラー・stop）を通知する。メインスレッドで呼ぶ
     var onEndFile: ((String) -> Void)?
+    /// 次のファイルを開き始めた（START_FILE）。メインスレッドで呼ぶ。前のファイルの END_FILE はこれより前に届く
+    var onStartFile: (() -> Void)?
 
     init(debug: Bool) {
         self.debug = debug
@@ -111,8 +113,9 @@ final class MPVPlayer {
         thread.start()
     }
 
-    /// URL（ファイルパスや fdclose://N）を再生する。decoded はデコーダーを通した TS か
-    func load(_ url: String, decoded: Bool = false) {
+    /// URL（ファイルパスや fdclose://N）を再生する。decoded はデコーダーを通した TS か。
+    /// options はこのファイルの間だけ効くオプション（loadfile の 4 つ目の引数。録画の再生で使う）
+    func load(_ url: String, decoded: Bool = false, options: [(String, String)] = []) {
         trackLock.withLock { self.decoded = decoded }
         renderQueue.async {
             self.firstFrame = true
@@ -122,7 +125,24 @@ final class MPVPlayer {
         // 別の映像になるので、ノイズ除去が前の映像のフレームを参照しないよう作り直す
         renderQueue.async { self.enhancer = nil }
         clear()
-        command(["loadfile", url, "replace"])
+        if options.isEmpty {
+            command(["loadfile", url, "replace"])
+        } else {
+            command(["loadfile", url, "replace", "-1", options.map { "\($0.0)=\($0.1)" }.joined(separator: ",")])
+        }
+    }
+
+    /// 一時停止する・解く
+    func setPaused(_ paused: Bool) {
+        guard let mpv else { return }
+        check(mpv_set_property_string(mpv, "pause", paused ? "yes" : "no"), "pause")
+    }
+
+    var isPaused: Bool { stringProperty("pause") == "yes" }
+
+    /// 再生位置を秒で指定して移る。exact でなければ近くのキーフレームへ（ドラッグ中に使う、速い）
+    func seek(to seconds: Double, exact: Bool) {
+        command(["seek", String(format: "%.3f", max(0, seconds)), exact ? "absolute+exact" : "absolute+keyframes"])
     }
 
     func stop() {
@@ -331,6 +351,8 @@ final class MPVPlayer {
                     // replace で次の再生に切り替わったときも STOP が来るので、そのまま通知する
                     DispatchQueue.main.async { [weak self] in self?.onEndFile?(reason) }
                 }
+            case MPV_EVENT_START_FILE:
+                DispatchQueue.main.async { [weak self] in self?.onStartFile?() }
             case MPV_EVENT_HOOK:
                 if let hook = event.data?.assumingMemoryBound(to: mpv_event_hook.self).pointee {
                     selectTracks()
@@ -464,7 +486,7 @@ final class MPVPlayer {
         return "vid=\(id) \(codec) \(w)x\(h) aid=\(aid) \(acodec)"
     }
 
-    private func stringProperty(_ name: String) -> String? {
+    func stringProperty(_ name: String) -> String? {
         guard let mpv, let s = mpv_get_property_string(mpv, name) else { return nil }
         defer { mpv_free(s) }
         return String(cString: s)

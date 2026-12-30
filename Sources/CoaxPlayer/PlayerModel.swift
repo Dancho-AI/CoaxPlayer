@@ -67,8 +67,29 @@ final class PlayerModel: ObservableObject {
     /// ネットの番組表を取った結果。設定画面に出す
     @Published private(set) var netGuideStatus = ""
     private var netGuideTask: Task<Void, Never>?
-    /// 視聴中に、映像の下半分に番組表を出す
-    @Published var showsGuide = false
+    /// 視聴中に、映像の下半分に番組表を出す。録画一覧とは同時に出さない
+    @Published var showsGuide = false {
+        didSet { if showsGuide { showsRecordings = false } }
+    }
+    /// 録画の一覧（~/Movies/coax/）
+    let recordings = RecordingLibrary()
+    /// 映像の上に録画の一覧を出す。開くたびに読み直す
+    @Published var showsRecordings = false {
+        didSet {
+            guard showsRecordings != oldValue, showsRecordings else { return }
+            showsGuide = false
+            recordings.refresh()
+        }
+    }
+    /// 再生している録画。ライブを見ているときは nil
+    @Published private(set) var playback: RecordingPlayback?
+    /// 録画の再生位置。シークバーに出す
+    let clock = PlaybackClock()
+    private var clockTimer: Timer?
+    /// 再生している録画を mpv が開き始めた（START_FILE が届いた）。それより前の END_FILE はライブのもの
+    private var playbackStarted = false
+    /// 再生している録画を mpv が開いたのを確かめた（path が一致した）
+    private var playbackConfirmed = false
     /// 最後に見たチャンネル（物理チャンネル）。起動したらこの局から見る
     private var lastChannel = UserDefaults.standard.string(forKey: "lastChannel") {
         didSet { UserDefaults.standard.set(lastChannel, forKey: "lastChannel") }
@@ -258,6 +279,15 @@ final class PlayerModel: ObservableObject {
         player.prefersOneSeg = oneSeg
         player.onOneSegAvailable = { [weak self] available in
             MainActor.assumeIsolated { self?.oneSegAvailable = available }
+        }
+        player.onEndFile = { [weak self] reason in
+            MainActor.assumeIsolated { self?.playbackEnded(reason) }
+        }
+        player.onStartFile = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.playback != nil else { return }
+                self.playbackStarted = true
+            }
         }
         channels = (try? ScanFile.load(config.scanPath)) ?? []
         // init の中では didSet が呼ばれないので、ここで読む
@@ -880,6 +910,7 @@ final class PlayerModel: ObservableObject {
     func stop() {
         finishRecording()
         guide.save()
+        endPlayback()
         // 先に子プロセスを止めてチューナーを解放する。中継は coax が終わると自分で閉じる。
         // DT295 は pix-ts を先に止める（coax tune --input は入力が終わると自分で終わる）
         pixTS?.stop()
@@ -905,6 +936,148 @@ final class PlayerModel: ObservableObject {
         captionRenderer = nil
         caption = nil
         status = "停止中"
+    }
+
+    // MARK: - 録画の再生
+
+    /// 録画を再生する。チューナーは 1 台なので、ライブの視聴を止める。録画中は、ライブを止めると録画も止まるので再生しない
+    func playRecording(_ item: RecordingItem) {
+        guard recording == nil, activeReservationID == nil, pendingReservationID == nil else {
+            status = "録画中は録画を再生できません（チューナーが 1 台で、ライブを止めると録画も止まるため）"
+            return
+        }
+        guard !scanning else {
+            status = "スキャン中は録画を再生できません"
+            return
+        }
+        guard let url = item.playURL, FileManager.default.fileExists(atPath: url.path) else {
+            status = "録画のファイルがありません: \(item.displayName)"
+            recordings.refresh()
+            return
+        }
+        stop()
+        // 録画の TS にワンセグがあっても、フルセグを映す（ワンセグのボタンは再生中は押せない）
+        player.prefersOneSeg = false
+        playback = RecordingPlayback(item: item, url: url, loadedAt: Date())
+        playbackStarted = false
+        playbackConfirmed = false
+        playing = item.channelName.isEmpty ? url.lastPathComponent : item.channelName
+        status = "録画を再生中: \(url.lastPathComponent)"
+        showsRecordings = false
+        showsGuide = false
+        clock.reset()
+        // ライブ向けの設定（放送の時刻のままの time-pos、1 スレッドのデコード）を、このファイルの間だけ戻す
+        player.load(url.path, options: [("rebase-start-time", "yes"), ("vd-lavc-threads", "0")])
+        clockTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickPlayback() }
+        }
+    }
+
+    /// 録画の再生をやめて、最後に見ていた局のライブに戻る
+    func returnToLive() {
+        showsRecordings = false
+        stop()
+        watchLast()
+    }
+
+    func togglePause() {
+        guard playback != nil else { return }
+        let paused = !player.isPaused
+        player.setPaused(paused)
+        clock.paused = paused
+    }
+
+    func seekPlayback(to seconds: Double, exact: Bool) {
+        guard playback != nil else { return }
+        let end = clock.duration > 0 ? clock.duration : seconds
+        let target = min(max(0, seconds), end)
+        player.seek(to: target, exact: exact)
+        clock.position = target
+    }
+
+    func seekPlayback(by offset: Double) {
+        seekPlayback(to: clock.position + offset, exact: true)
+    }
+
+    /// 録画中・変換中のファイルは消せない（消せない理由を返す）。再生はできるが、変換中は TS を再生する
+    func busyReason(_ item: RecordingItem) -> String? {
+        let paths = Set(item.files.map(\.standardizedFileURL.path))
+        let recordingPaths = [recording?.standardizedFileURL.path, RecordingLibrary.sharedRecordingPath()
+            .map { URL(fileURLWithPath: $0).standardizedFileURL.path }].compactMap { $0 }
+        if recordingPaths.contains(where: paths.contains) { return "録画中" }
+        if let ts = item.ts, Mp4ConvertQueue.shared.isConverting(ts) { return "変換中" }
+        return nil
+    }
+
+    /// 録画をゴミ箱に入れる（.ts と .mp4 の両方）。再生中なら先に止める
+    func deleteRecording(_ item: RecordingItem) {
+        if let reason = busyReason(item) {
+            status = "\(reason)のため削除できません: \(item.displayName)"
+            return
+        }
+        if playback?.item.id == item.id {
+            stop()
+            status = "再生を止めました"
+        }
+        // ゴミ箱に入れるのは数秒かかることがあるので、画面を止めないよう裏で行う
+        let files = item.files, name = item.displayName
+        status = "ゴミ箱に入れています: \(name)"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failed: [String] = []
+            for url in files {
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                } catch {
+                    failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.status = failed.isEmpty ? "ゴミ箱に入れました: \(name)" : "削除できませんでした: \(failed.joined(separator: "、"))"
+                    self.recordings.refresh()
+                }
+            }
+        }
+    }
+
+    private func tickPlayback() {
+        guard let playback else { return }
+        if !playbackConfirmed {
+            if player.stringProperty("path") == playback.url.path {
+                playbackConfirmed = true
+            } else if Date().timeIntervalSince(playback.loadedAt) > 8 {
+                let name = playback.url.lastPathComponent
+                stop()
+                status = "録画を開けませんでした: \(name)"
+                showsRecordings = true
+                return
+            }
+        }
+        clock.update(position: player.doubleProperty("time-pos"), duration: player.doubleProperty("duration"),
+                     paused: player.isPaused)
+    }
+
+    /// 録画を最後まで見た（または読めなかった）ら、再生をやめて録画一覧に戻る（ライブには戻らない）。
+    /// ライブを止めた直後に前の中継の終わりが届くことがあるので、録画を開き始める（START_FILE）前の終わりは無視する
+    private func playbackEnded(_ reason: String) {
+        guard let playback, playbackStarted, reason == "ストリーム終了" || reason.hasPrefix("再生エラー") else { return }
+        let name = playback.url.lastPathComponent
+        stop()
+        status = reason == "ストリーム終了" ? "再生が終わりました: \(name)" : "録画を再生できませんでした（\(reason)）: \(name)"
+        showsRecordings = true
+    }
+
+    /// 録画の再生の後始末。stop() から呼ぶ。一時停止とワンセグの選択を、ライブ向けに戻す
+    private func endPlayback() {
+        guard playback != nil else { return }
+        clockTimer?.invalidate()
+        clockTimer = nil
+        playback = nil
+        playbackStarted = false
+        playbackConfirmed = false
+        player.setPaused(false)
+        player.prefersOneSeg = oneSeg
+        clock.reset()
     }
 
     func toggleRecording() {
@@ -1016,6 +1189,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func toggleOneSeg() {
+        guard playback == nil else { return }
         oneSeg.toggle()
         player.prefersOneSeg = oneSeg
     }

@@ -80,7 +80,8 @@ echo "built libaribcaption"
 # h264・aac・mpegvideo のデマルチプレクサーは、PMT より先に届いたストリームの中身を判別するのに要る。
 # 録画の TS から MP4 を作るため、ffmpeg コマンド、MP4 の書き出し、AAC のエンコーダーも入れる。
 # 録画を MP4 に圧縮するため、VideoToolbox の H.264・HEVC のエンコーダーも入れる。
-# 一覧のプレビュー用に、映像の 1 コマを生の画素で書き出す rawvideo も入れる（画像にするのはアプリ側）
+# 一覧のプレビュー用に、映像の 1 コマを生の画素で書き出す rawvideo も入れる（画像にするのはアプリ側）。
+# 録画一覧から MP4 を再生するため、MP4 の読み込み（mov）と HEVC のデコードも入れる
 fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
   8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 (cd "$SRC/ffmpeg" &&
@@ -90,10 +91,10 @@ fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
     --extra-ldflags="-Wl,-rpath,$PREFIX/lib -Wl,-headerpad_max_install_names" \
     --disable-autodetect --disable-network --disable-everything --disable-avdevice \
     --enable-videotoolbox --enable-audiotoolbox \
-    --enable-demuxer=mpegts,h264,aac,mpegvideo \
-    --enable-parser=h264,mpegvideo,aac,aac_latm \
-    --enable-decoder=h264,mpeg2video,aac,aac_latm \
-    --enable-hwaccel=h264_videotoolbox,mpeg2_videotoolbox \
+    --enable-demuxer=mpegts,h264,aac,mpegvideo,mov \
+    --enable-parser=h264,hevc,mpegvideo,aac,aac_latm \
+    --enable-decoder=h264,hevc,mpeg2video,aac,aac_latm \
+    --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,mpeg2_videotoolbox \
     --enable-protocol=file,pipe \
     --enable-muxer=mp4,rawvideo --enable-encoder=aac,rawvideo,h264_videotoolbox,hevc_videotoolbox --enable-bsf=aac_adtstoasc \
     --enable-filter=aformat,aresample,anull,format,null,scale,bwdif,yadif >/dev/null &&
