@@ -99,6 +99,14 @@ final class CommentStage {
 
     static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
+    /// 時刻の出どころ。nil ならこのプロセスの起動からの秒（ライブ）。録画の再生では再生位置（秒）を返す
+    var clock: (() -> TimeInterval)?
+    /// 一時停止中。時刻が進まないので、描き直しを止める
+    var frozen = false
+
+    /// 描くときの今の時刻
+    func time() -> TimeInterval { clock?() ?? Self.now() }
+
     func enqueue(_ comment: JikkyoComment, at time: TimeInterval) {
         let index = pending.lastIndex { $0.at <= time }.map { $0 + 1 } ?? 0
         pending.insert((time, comment), at: index)
@@ -252,12 +260,12 @@ struct CommentCanvas: View {
     var body: some View {
         GeometryReader { geometry in
             // 出すコメントが無い間は止める（revision が変わると、ここが評価し直される）
-            TimelineView(.animation(paused: stage.isIdle(at: CommentStage.now()))) { timeline in
+            TimelineView(.animation(paused: stage.frozen || stage.isIdle(at: stage.time()))) { timeline in
                 Canvas { gc, size in
                     // timeline.date を読まないと、SwiftUI は Canvas が変わっていないとみなして描き直さない
                     // （コメントが届いたときにしか描かれず、流れずに止まって見える）
                     _ = timeline.date
-                    let now = CommentStage.now()
+                    let now = stage.time()
                     stage.size = size
                     stage.appearance = appearance
                     stage.advance(to: now)

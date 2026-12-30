@@ -78,6 +78,11 @@ final class JikkyoModel: ObservableObject {
         }
     }
 
+    /// 録画しているあいだ、その局の実況を録画と同じ名前の .jk.json に保存する。選んでいなければオン
+    @Published var recordsComments = defaults.object(forKey: "jikkyoRecord") as? Bool ?? true {
+        didSet { Self.defaults.set(recordsComments, forKey: "jikkyoRecord") }
+    }
+
     @Published private(set) var state = State.idle
     /// 見ている局（変わるとトグルの表示も変わるので公開する）
     @Published private var channel: Channel?
@@ -91,6 +96,8 @@ final class JikkyoModel: ObservableObject {
     /// 今つないでいる jk
     private var connectedJK: Int?
     private var ngList: [String] = []
+    /// 録画中の実況の記録。録画していない・保存しない・対応局でないときは nil
+    private(set) var recorder: JikkyoRecorder?
 
     var appearance: JikkyoAppearance {
         JikkyoAppearance(opacity: opacity, scale: fontScale, duration: duration, showsFixed: showsFixed)
@@ -124,6 +131,44 @@ final class JikkyoModel: ObservableObject {
         enabled.toggle()
     }
 
+    /// NG ワードを含む（出さない）
+    func isNG(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        return ngList.contains { lowered.contains($0) }
+    }
+
+    /// 録画を始めた。保存がオンで、その局に実況があれば記録を始める
+    func startRecording(to url: URL, channel: Channel) {
+        stopRecording()
+        guard recordsComments else {
+            Self.log("録画用: 保存しない設定なので記録しない")
+            return
+        }
+        guard let jk = JikkyoChannels.jk(for: channel, overrides: overrides) else {
+            Self.log("録画用: \(channel.name) には実況が無いので記録しない")
+            return
+        }
+        do {
+            recorder = try JikkyoRecorder(jk: jk, recording: url, delay: delay)
+            Self.log("録画用: jk\(jk) を \(JikkyoArchive.url(forRecording: url).lastPathComponent) に記録する")
+        } catch {
+            Self.log("録画用: ファイルを作れない（\(error.localizedDescription)）")
+        }
+        syncRecorder()
+    }
+
+    /// 録画を止めた。記録を閉じる
+    func stopRecording() {
+        recorder?.finish()
+        recorder = nil
+    }
+
+    /// 表示用の接続が録画と同じ jk を受けていれば、その受信を回す（二重につながない）。そうでなければ裏の接続を張る
+    private func syncRecorder() {
+        guard let recorder else { return }
+        recorder.setOwnConnection(connectedJK != recorder.jk)
+    }
+
     /// 状態に合わせて、つなぐ・切る・つなぎ替える
     private func update() {
         let jk = enabled ? currentJK : nil
@@ -139,6 +184,7 @@ final class JikkyoModel: ObservableObject {
             } else {
                 Self.log("切断")
             }
+            syncRecorder()
         }
         if !enabled {
             state = .off
@@ -165,11 +211,12 @@ final class JikkyoModel: ObservableObject {
             Self.log("jk\(jk): \(reason)。\(seconds) 秒後につなぎ直す")
             state = .retrying(jk: jk, reason: reason, seconds: seconds)
         case .comment(let comment, let backlog):
+            // 録画中なら記録にも回す（NG ワードも含めてすべて。録画を始める前の過去のコメントは記録の側で捨てる）
+            if let recorder, !recorder.usesOwnConnection, recorder.jk == jk { recorder.record(comment) }
             // 過去のコメントは出さない
             guard !backlog else { return }
             if Self.verbose { Self.log("コメント: \(comment.text)") }
-            let lowered = comment.text.lowercased()
-            guard !ngList.contains(where: { lowered.contains($0) }) else { return }
+            guard !isNG(comment.text) else { return }
             // 投稿された時刻 + 遅延で出す。届く前の時刻にはできないので、遅延が負のときは届いたらすぐ出す
             let wait = max(0, comment.postedAt.timeIntervalSinceNow + delay)
             stage.enqueue(comment, at: CommentStage.now() + min(wait, 15))

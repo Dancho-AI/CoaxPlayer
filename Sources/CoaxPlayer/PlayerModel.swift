@@ -266,6 +266,8 @@ final class PlayerModel: ObservableObject {
     }
     /// ニコニコ実況のコメント表示
     let jikkyo = JikkyoModel()
+    /// 録画の再生中に、保存した実況を再生位置に合わせて流す
+    let jikkyoReplay = JikkyoReplay()
     private var scanner: CoaxProcess?
     private var debugTimer: Timer?
     private var captionRenderer: CaptionRenderer?
@@ -280,6 +282,7 @@ final class PlayerModel: ObservableObject {
         player.onOneSegAvailable = { [weak self] available in
             MainActor.assumeIsolated { self?.oneSegAvailable = available }
         }
+        jikkyoReplay.isHidden = { [weak jikkyo] text in jikkyo?.isNG(text) ?? false }
         player.onEndFile = { [weak self] reason in
             MainActor.assumeIsolated { self?.playbackEnded(reason) }
         }
@@ -966,6 +969,7 @@ final class PlayerModel: ObservableObject {
         showsRecordings = false
         showsGuide = false
         clock.reset()
+        jikkyoReplay.load(JikkyoArchive.url(forRecordingID: item.id))
         // ライブ向けの設定（放送の時刻のままの time-pos、1 スレッドのデコード）を、このファイルの間だけ戻す
         player.load(url.path, options: [("rebase-start-time", "yes"), ("vd-lavc-threads", "0")])
         clockTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -985,6 +989,7 @@ final class PlayerModel: ObservableObject {
         let paused = !player.isPaused
         player.setPaused(paused)
         clock.paused = paused
+        jikkyoReplay.setPaused(paused, position: player.doubleProperty("time-pos"))
     }
 
     func seekPlayback(to seconds: Double, exact: Bool) {
@@ -993,6 +998,7 @@ final class PlayerModel: ObservableObject {
         let target = min(max(0, seconds), end)
         player.seek(to: target, exact: exact)
         clock.position = target
+        jikkyoReplay.seek(to: target)
     }
 
     func seekPlayback(by offset: Double) {
@@ -1009,7 +1015,7 @@ final class PlayerModel: ObservableObject {
         return nil
     }
 
-    /// 録画をゴミ箱に入れる（.ts と .mp4 の両方）。再生中なら先に止める
+    /// 録画をゴミ箱に入れる（.ts と .mp4 の両方と、あれば実況の .jk.json）。再生中なら先に止める
     func deleteRecording(_ item: RecordingItem) {
         if let reason = busyReason(item) {
             status = "\(reason)のため削除できません: \(item.displayName)"
@@ -1053,8 +1059,9 @@ final class PlayerModel: ObservableObject {
                 return
             }
         }
-        clock.update(position: player.doubleProperty("time-pos"), duration: player.doubleProperty("duration"),
-                     paused: player.isPaused)
+        let position = player.doubleProperty("time-pos")
+        clock.update(position: position, duration: player.doubleProperty("duration"), paused: player.isPaused)
+        jikkyoReplay.tick(position: position, paused: player.isPaused)
     }
 
     /// 録画を最後まで見た（または読めなかった）ら、再生をやめて録画一覧に戻る（ライブには戻らない）。
@@ -1078,6 +1085,7 @@ final class PlayerModel: ObservableObject {
         player.setPaused(false)
         player.prefersOneSeg = oneSeg
         clock.reset()
+        jikkyoReplay.unload()
     }
 
     func toggleRecording() {
@@ -1102,6 +1110,7 @@ final class PlayerModel: ObservableObject {
         }
         recording = url
         recordingSource = source
+        jikkyo.startRecording(to: url, channel: channel)
         let sourceName = if case .reservation = source { "reservation" } else { "manual" }
         SharedRecordingState(recording: .init(physical: channel.channel, channelName: channel.name, title: title,
                                               startedAt: startedAt, plannedEndAt: plannedEnd, source: sourceName,
@@ -1232,6 +1241,7 @@ final class PlayerModel: ObservableObject {
         guard let url = recording else { return }
         let source = recordingSource
         tee?.stopRecording()
+        jikkyo.stopRecording()
         recording = nil
         recordingSource = nil
         // 変換では再生中の映像と音声を選べるようにする。フルセグも届いているときに、再生していない方を選ばないため

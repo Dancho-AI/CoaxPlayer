@@ -430,8 +430,12 @@ struct VideoArea: View {
                 VideoView(layer: model.player.layer)
                     .frame(width: video.width, height: video.height)
                     .offset(x: video.minX, y: video.minY)
-                // 実況のコメント。映像の上、字幕の下に重ねる
-                if model.jikkyo.enabled {
+                // 実況のコメント。映像の上、字幕の下に重ねる。録画の再生中は、保存した実況を再生位置に合わせて流す
+                if model.playback != nil {
+                    JikkyoReplayLayer(replay: model.jikkyoReplay, jikkyo: model.jikkyo)
+                        .frame(width: video.width, height: video.height)
+                        .offset(x: video.minX, y: video.minY)
+                } else if model.jikkyo.enabled {
                     JikkyoLayer(jikkyo: model.jikkyo)
                         .frame(width: video.width, height: video.height)
                         .offset(x: video.minX, y: video.minY)
@@ -520,6 +524,19 @@ struct JikkyoLayer: View {
     var body: some View {
         CommentOverlayView(stage: jikkyo.stage, appearance: jikkyo.appearance, revision: jikkyo.revision)
             .allowsHitTesting(false)
+    }
+}
+
+/// 録画の再生中に、保存した実況のコメントを描く。見た目はライブの実況の設定を使う
+struct JikkyoReplayLayer: View {
+    @ObservedObject var replay: JikkyoReplay
+    @ObservedObject var jikkyo: JikkyoModel
+
+    var body: some View {
+        if replay.available && replay.enabled {
+            CommentOverlayView(stage: replay.stage, appearance: jikkyo.appearance, revision: replay.revision)
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -814,6 +831,12 @@ struct JikkyoSettings: View {
             Text(jikkyo.stateLabel)
                 .foregroundStyle(.secondary)
             Text("NX-Jikkyo（nx-jikkyo.tsukumijima.net）から、見ている局の実況コメントを受け取って映像の上に流す。受信だけで投稿はしない。プレイヤー画面の「実況」でもオン・オフを切り替えられる。個人が運営する非公式のサービスなので、つながらないときはコメントが出ないだけで、視聴と録画には関わらない。実況は関東の放送が基準")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Section("録画") {
+            Toggle("録画時に実況も保存する", isOn: $jikkyo.recordsComments)
+            Text("録画（手動・予約）のあいだ、その局の実況コメントを録画と同じフォルダーに同じ名前の .jk.json で保存する。実況のある局だけ。コメントを表示していないときや別の局のときは、録画のために別につなぐ。録画を再生すると、再生バーの「実況」で再生位置に合わせて流せる（ライブの「実況」とは別に切り替える）。保存する時刻には、下の遅れの調整を足しておく")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

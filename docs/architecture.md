@@ -24,6 +24,7 @@
 - `Sources/CoaxPlayer/GuideView.swift` — 番組表（視聴画面の下半分に重ねる）
 - `Sources/CoaxPlayer/Jikkyo.swift` — ニコニコ実況の設定・状態（`JikkyoModel`）。見ている局に合わせた接続の切り替え、NG ワード、遅れの調整
 - `Sources/CoaxPlayer/JikkyoClient.swift` — NX-Jikkyo の WebSocket（視聴セッションとコメント）の受信と再接続
+- `Sources/CoaxPlayer/JikkyoArchive.swift` — 録画に合わせた実況の保存と再生。`.jk.json` の形と読み書き（`JikkyoArchive`・`JikkyoArchiveWriter`）、録画 1 本ぶんの記録（`JikkyoRecorder`）、録画の再生中に再生位置に合わせて流す（`JikkyoReplay`）
 - `Sources/CoaxPlayer/JikkyoChannels.swift` — 局 → 実況チャンネル（jk）の既定の対応と、設定での上書き
 - `Sources/CoaxPlayer/JikkyoOverlay.swift` — コメントの配置（`CommentStage`。行の衝突回避と間引き）と描画（`CommentCanvas`）
 - `Sources/CoaxPlayer/DebugSnapshot.swift` — 動作確認用。`--debug` と環境変数 `COAXPLAYER_SNAPSHOT` のときだけ、自分のウィンドウを撮り、実況のオン・オフや局の切り替えを決まった時刻に行う
@@ -184,6 +185,8 @@ mpv には字幕を描かせず（`sid=no`）、アプリが別のレイヤー�
 
 `stop()` は再生の後始末（`endPlayback()`）も行う。一時停止を解き、`prefersOneSeg` を視聴の設定に戻す。「ライブに戻る」は `stop()` のあと `watchLast()` で最後に見ていた局を選ぶ。予約録画の開始時刻には、ファイルの再生と同じく `play` で予約の局へ切り替える。
 
+録画に `.jk.json` があれば、再生を始めるときに `JikkyoReplay.load` で読み、保存した実況を流す（下の「録画に合わせた実況」）。削除では `.jk.json` も一緒にゴミ箱に入れる（`RecordingItem.files`）。
+
 同梱の FFmpeg（libmpv も使う）に、MP4 を読む `mov` のデマルチプレクサーと、HEVC のデコーダー・パーサーを入れてある（`scripts/build-deps.sh`）。古い `.deps` で組んだものでは、MP4 は「unrecognized file format」で開けない（一覧に戻って理由を出す）。
 
 ## 予約録画
@@ -253,6 +256,24 @@ NX-Jikkyo（tsukumijima/NX-Jikkyo）から受信だけを行う（`JikkyoClient`
 4. 同時に出すのは 80 件まで。超えたら古い順に消す
 5. 出すものが無い間は `TimelineView` を止める。`JikkyoModel.revision` はコメントが届いたときと、出し終わる時刻（`CommentStage.busyUntil`）を過ぎたときに増え、そのたびに `TimelineView` の止める・動かすを決め直す
 6. `Canvas` の中で `timeline.date` を読む。読まないと、SwiftUI は `Canvas` が変わっていないとみなして毎フレームは描き直さず、コメントが届いたときにしか描かれない（流れずに止まって見える）
+
+## 録画に合わせた実況
+
+保存（`JikkyoRecorder`）:
+
+1. `PlayerModel.startRecording` が録画を始めたら `JikkyoModel.startRecording` を呼ぶ。設定「録画時に実況も保存する」（`jikkyoRecord`、最初はオン）がオンで、その局の jk があれば、録画と同じ名前の `.jk.json` を作って記録を始める。`finishRecording` で閉じる（予約の録画が途切れて続きのファイル `_2` に移るときは、ファイルごとに別の `.jk.json` になる）
+2. 受信の経路は `JikkyoModel.syncRecorder` が決める。表示用の `JikkyoClient` が同じ jk を受けていれば、その受信（`handle(.comment)`）をそのまま回す。表示がオフ・別の jk のときは、録画用に別の `JikkyoClient` を張る（記録を閉じたら切る）。表示を途中で入り切りしたら、その場で切り替える
+3. 書くのは録画を始めた時刻以後に投稿されたものだけ。NG ワードも含めてすべて書く（NG は再生のときに当てる）。つなぎ直したときの過去のコメント（最大 10 件）は、録画中に投稿されたものなら書く（切れていた間の穴埋め）。同じコメント（投稿の時刻・user_id・本文が同じ）は直近 500 件の中で二度書かない
+4. `t`（ミリ秒）は「投稿の時刻 + 遅れの調整 − 録画を始めた時刻」。遅れの調整は録画を始めたときの値を足し込み、`delayMs` にも残す。ライブでは届く前には出せないので負の調整は効き切らないが、保存では足し込んだとおりの時刻になる
+5. 書き込みは裏の直列キューで 1 件ずつ書き足す（`{"…ヘッダー…","comments":[` のあとに 1 行 1 件）。閉じるときに `],"endedAt":…,"count":N}` を書く。メモリには溜めない。閉じられなかったファイル（落ちたとき）は、読むときに末尾の `,` を落として `]}` を補う
+
+再生（`JikkyoReplay`）:
+
+1. コメントを `t` の順に読み込み、専用の `CommentStage` に積む。この `CommentStage` は `clock` に再生位置（秒）を返す関数を持ち、出す時刻も描く時刻も再生位置で数える（ライブはこのプロセスの起動からの秒）。レーンの割り当て・流れ方・同時に出す数の上限はライブと同じ
+2. 再生位置は、0.25 秒ごとの `tickPlayback` で mpv の `time-pos` に合わせ、その間は経過時間で補う。ずれが 0.1 秒を超えたら合わせ直し、1.5 秒を超えたら飛んだとみなして出し直す
+3. 一時停止中は再生位置を止め、`CommentStage.frozen` で `TimelineView` も止める（流れているコメントはその場に止まる）
+4. シーク（`seekPlayback`）では、出しているコメントを消し、移った先の時刻以後のコメントから積み直す（前のコメントは遡って出さない）。シークの直後は mpv の `time-pos` がまだ前の位置のことがあるので、移った先に届くまで（最大 2 秒）合わせ直さない
+5. 1 秒先までのコメントを積んでおく。再生バーの「実況」（`jikkyoReplayEnabled`、最初はオン）がオフなら積まない
 
 ## 実装上の制限
 

@@ -5,7 +5,8 @@ import AppKit
 /// （画面収録の許可が無くても、自分のウィンドウは撮れる）。
 /// COAXPLAYER_SNAPSHOT_STEPS に「秒:操作」をカンマ区切りで並べる。操作は shot（撮る）・jikkyo-on・jikkyo-off・oneseg-on・oneseg-off・next（次の局）。
 /// 録画の一覧は recordings（開く）・close・play（COAXPLAYER_SNAPSHOT_MATCH を名前に含む最初の録画を再生）・seekNN（NN% へ）・
-/// play=名前の一部・pause・resume・live（ライブに戻る）・delete（MATCH の録画を確かめずに消す）・delete=名前の一部・refresh・record・record-stop・dump（一覧の状態を出す）
+/// play=名前の一部・pause・resume・live（ライブに戻る）・delete（MATCH の録画を確かめずに消す）・delete=名前の一部・refresh・record・record-stop・dump（一覧の状態を出す）。
+/// 録画の実況は jkrec-on・jkrec-off（設定「録画時に実況も保存する」）、replay-on・replay-off（再生バーの実況）
 @MainActor
 enum DebugSnapshot {
     static func start(model: PlayerModel) {
@@ -42,6 +43,10 @@ enum DebugSnapshot {
                     case "record": if model.recording == nil { model.toggleRecording() }
                     case "record-stop": if model.recording != nil { model.toggleRecording() }
                     case "dump": dump(model)
+                    case "jkrec-on": model.jikkyo.recordsComments = true
+                    case "jkrec-off": model.jikkyo.recordsComments = false
+                    case "replay-on": model.jikkyoReplay.enabled = true
+                    case "replay-off": model.jikkyoReplay.enabled = false
                     case let seek where seek.hasPrefix("seek"):
                         if let percent = Double(seek.dropFirst(4)) {
                             model.seekPlayback(to: model.clock.duration * percent / 100, exact: true)
@@ -54,6 +59,9 @@ enum DebugSnapshot {
                     var line = "snapshot: \(tag) \(model.jikkyo.stateLabel) oneSeg=\(model.oneSeg) available=\(model.oneSegAvailable) "
                     line += "\(model.player.videoSummary()) playback=\(playback) pos=\(pos) paused=\(model.clock.paused) "
                     line += "playing=\(model.playing ?? "-") current=\(model.current?.channel ?? "-") recording=\(recording) "
+                    let replay = model.jikkyoReplay
+                    line += "replay=\(replay.available ? "\(replay.enabled ? "on" : "off")/\(replay.count)件/表示\(replay.stage.active.count)@\(String(format: "%.1f", replay.now()))" : "-") "
+                    line += "jkrec=\(model.jikkyo.recorder.map { "jk\($0.jk)/\($0.count)件/\($0.usesOwnConnection ? "裏" : "共有")" } ?? "-") "
                     line += "status=\(model.status)\n"
                     FileHandle.standardError.write(Data(line.utf8))
                 }
@@ -70,7 +78,7 @@ enum DebugSnapshot {
         for item in model.recordings.items {
             let line = "recordings: \(item.displayName) | \(RecordingListPage.date(item.date)) | \(item.channelName) | \(item.title) | "
                 + "\(PlaybackClock.format(item.duration)) | \(item.size) | \(item.formatLabel) | play=\(item.playURL?.pathExtension ?? "-") | "
-                + "busy=\(model.busyReason(item) ?? "-")\n"
+                + "busy=\(model.busyReason(item) ?? "-") | jk=\(item.jikkyo?.lastPathComponent ?? "-")\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
     }

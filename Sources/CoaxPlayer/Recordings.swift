@@ -8,6 +8,8 @@ struct RecordingItem: Identifiable, Equatable {
     let id: String
     var ts: URL?
     var mp4: URL?
+    /// 録画に合わせて保存した実況（.jk.json）
+    var jikkyo: URL?
     /// ファイル名の日時。読めなければファイルの作成日時
     let date: Date
     let channelName: String
@@ -34,8 +36,8 @@ struct RecordingItem: Identifiable, Equatable {
         return ts ?? mp4
     }
 
-    /// 消すファイル
-    var files: [URL] { [ts, mp4].compactMap { $0 } }
+    /// 消すファイル（実況の .jk.json も一緒に消す）
+    var files: [URL] { [ts, mp4, jikkyo].compactMap { $0 } }
 }
 
 /// ~/Movies/coax/ の録画の一覧。開いたとき（と更新のボタン）にだけ読み直す
@@ -103,7 +105,12 @@ final class RecordingLibrary: ObservableObject {
         guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys,
                                                      options: [.skipsHiddenFiles]) else { return [] }
         var groups: [String: (ts: URL?, mp4: URL?, size: Int64, created: Date, stamp: String)] = [:]
+        var jikkyo: [String: URL] = [:]
         for url in urls {
+            if url.lastPathComponent.hasSuffix(JikkyoArchive.suffix) {
+                jikkyo[String(url.path.dropLast(JikkyoArchive.suffix.count))] = url
+                continue
+            }
             let ext = url.pathExtension.lowercased()
             guard ext == "ts" || ext == "mp4",
                   let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
@@ -119,7 +126,7 @@ final class RecordingLibrary: ObservableObject {
         return groups.map { id, group in
             let name = URL(fileURLWithPath: id).lastPathComponent
             let parsed = parse(name)
-            let item = RecordingItem(id: id, ts: group.ts, mp4: group.mp4, date: parsed?.date ?? group.created,
+            let item = RecordingItem(id: id, ts: group.ts, mp4: group.mp4, jikkyo: jikkyo[id], date: parsed?.date ?? group.created,
                                      channelName: parsed?.channel ?? "", title: parsed?.title ?? name,
                                      size: group.size, duration: nil)
             return (item, group.stamp)
@@ -359,6 +366,7 @@ struct PlaybackBar: View {
             Text(PlaybackClock.format(clock.duration > 0 ? clock.duration : nil))
                 .monospacedDigit()
                 .frame(minWidth: 56, alignment: .leading)
+            JikkyoReplayToggle(replay: model.jikkyoReplay)
             IconButton(symbol: "list.bullet", help: "録画一覧", active: model.showsRecordings) {
                 model.showsRecordings.toggle()
             }
@@ -368,5 +376,20 @@ struct PlaybackBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .background(Color.panel)
+    }
+}
+
+/// 再生バーの「実況」のトグル。ライブの実況のトグルとは別に保存する。.jk.json の無い録画では押せなくする
+struct JikkyoReplayToggle: View {
+    @ObservedObject var replay: JikkyoReplay
+
+    var body: some View {
+        IconButton(symbol: "", title: "実況", help: replay.label, active: replay.enabled && replay.available) {
+            replay.enabled.toggle()
+        }
+        .disabled(!replay.available)
+        .opacity(replay.available ? 1 : 0.35)
+        .help(replay.label)
+        .accessibilityLabel("録画の実況")
     }
 }
