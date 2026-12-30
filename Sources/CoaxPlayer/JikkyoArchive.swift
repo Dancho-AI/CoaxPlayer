@@ -12,6 +12,8 @@ import Foundation
 /// ```
 /// - t は録画を始めてからの経過ミリ秒で、コメントを出す時刻（投稿された時刻 + 遅れの調整 − 録画を始めた時刻）
 /// - date は投稿された時刻（UNIX ミリ秒）。user は NX-Jikkyo の user_id
+/// - gaps は受信が途切れてつなぎ直したところ（t は気づいた時刻の経過ミリ秒、reason は理由）。無ければ書かない。
+///   見張りが止まったとみなしたときは、その前のしきい値ぶん（既定 90 秒）も取りこぼしている見込みがある
 /// - 長い録画でもメモリに溜めないよう、コメントは届くたびに 1 行ずつ書き足す。録画を止めたら `]` と endedAt・count を書いて閉じる。
 ///   アプリが落ちて閉じられなかったファイルは、読むときに `]}` を補って読む
 enum JikkyoArchive {
@@ -117,10 +119,14 @@ final class JikkyoArchiveWriter: @unchecked Sendable {
     }
 
     /// 閉じる。書き残しが無いよう、書き終わるまで待つ
-    func finish(endedAt: Date) {
+    func finish(endedAt: Date, gaps: [[String: Any]] = []) {
         queue.sync {
             guard let handle else { return }
-            let tail = "\n],\"endedAt\":\"\(JikkyoArchive.dateFormatter.string(from: endedAt))\",\"count\":\(written)}\n"
+            var tail = "\n],\"endedAt\":\"\(JikkyoArchive.dateFormatter.string(from: endedAt))\",\"count\":\(written)"
+            if !gaps.isEmpty, let data = try? JSONSerialization.data(withJSONObject: gaps, options: [.sortedKeys]) {
+                tail += ",\"gaps\":" + String(decoding: data, as: UTF8.self)
+            }
+            tail += "}\n"
             try? handle.write(contentsOf: Data(tail.utf8))
             try? handle.close()
             self.handle = nil
@@ -143,6 +149,8 @@ final class JikkyoRecorder {
     private var recentKeys = Set<String>()
     private var recentOrder: [String] = []
     private(set) var count = 0
+    /// 受信が途切れてつなぎ直したところ。閉じるときに gaps として書く
+    private var gaps: [[String: Any]] = []
 
     var usesOwnConnection: Bool { ownClient != nil }
 
@@ -172,13 +180,15 @@ final class JikkyoRecorder {
     /// 裏の接続を張る・切る
     func setOwnConnection(_ on: Bool) {
         if on, ownClient == nil {
-            let client = JikkyoClient()
+            let client = JikkyoClient(label: "録画用")
             client.onEvent = { [weak self] event in
                 guard let self else { return }
                 switch event {
                 case .comment(let comment, _): self.record(comment)
                 case .connected: JikkyoModel.log("録画用: jk\(self.jk) の受信を開始")
-                case .retrying(let reason, let seconds): JikkyoModel.log("録画用: jk\(self.jk) \(reason)。\(seconds) 秒後につなぎ直す")
+                case .retrying(let reason, let seconds, let stalled):
+                    JikkyoModel.log("録画用: jk\(self.jk) \(reason)。\(seconds) 秒後につなぎ直す")
+                    self.noteGap(reason: reason, stalled: stalled, via: "裏の接続")
                 default: break
                 }
             }
@@ -192,14 +202,22 @@ final class JikkyoRecorder {
         }
     }
 
+    /// 記録に使っている接続が途切れた。ログに残し、.jk.json の gaps に足す
+    func noteGap(reason: String, stalled: Bool, via: String) {
+        let t = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+        guard t >= 0 else { return }
+        gaps.append(["t": t, "reason": reason, "stalled": stalled])
+        JikkyoModel.log("録画用: \(url.lastPathComponent) の記録に欠けがありうる（\(via)、録画から \(t / 1000) 秒、\(reason)）")
+    }
+
     func finish() {
         if let client = ownClient {
             client.stop()
             ownClient = nil
             JikkyoModel.log("録画用: 裏の接続を切る")
         }
-        writer.finish(endedAt: Date())
-        JikkyoModel.log("録画用: \(url.lastPathComponent) に \(count) 件を保存")
+        writer.finish(endedAt: Date(), gaps: gaps)
+        JikkyoModel.log("録画用: \(url.lastPathComponent) に \(count) 件を保存" + (gaps.isEmpty ? "" : "（途切れ \(gaps.count) 回）"))
     }
 }
 

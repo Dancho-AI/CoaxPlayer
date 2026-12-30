@@ -92,7 +92,7 @@ final class JikkyoModel: ObservableObject {
     private var idleCheck: Task<Void, Never>?
 
     let stage = CommentStage()
-    private let client = JikkyoClient()
+    private let client = JikkyoClient(label: "表示用")
     /// 今つないでいる jk
     private var connectedJK: Int?
     private var ngList: [String] = []
@@ -207,9 +207,13 @@ final class JikkyoModel: ObservableObject {
             state = .connected(jk: jk, viewers: nil)
         case .statistics(let viewers, _):
             if case .connected = state { state = .connected(jk: jk, viewers: viewers) }
-        case .retrying(let reason, let seconds):
+        case .retrying(let reason, let seconds, let stalled):
             Self.log("jk\(jk): \(reason)。\(seconds) 秒後につなぎ直す")
             state = .retrying(jk: jk, reason: reason, seconds: seconds)
+            // 録画がこの接続の受信を使っていれば、記録に欠けがありうることを残す
+            if let recorder, !recorder.usesOwnConnection, recorder.jk == jk {
+                recorder.noteGap(reason: reason, stalled: stalled, via: "共有")
+            }
         case .comment(let comment, let backlog):
             // 録画中なら記録にも回す（NG ワードも含めてすべて。録画を始める前の過去のコメントは記録の側で捨てる）
             if let recorder, !recorder.usesOwnConnection, recorder.jk == jk { recorder.record(comment) }
