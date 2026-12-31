@@ -6,7 +6,8 @@ import AppKit
 /// COAXPLAYER_SNAPSHOT_STEPS に「秒:操作」をカンマ区切りで並べる。操作は shot（撮る）・jikkyo-on・jikkyo-off・oneseg-on・oneseg-off・next（次の局）。
 /// 録画の一覧は recordings（開く）・close・play（COAXPLAYER_SNAPSHOT_MATCH を名前に含む最初の録画を再生）・seekNN（NN% へ）・
 /// play=名前の一部・pause・resume・live（ライブに戻る）・delete（MATCH の録画を確かめずに消す）・delete=名前の一部・refresh・record・record-stop・dump（一覧の状態を出す）。
-/// 録画の実況は jkrec-on・jkrec-off（設定「録画時に実況も保存する」）、replay-on・replay-off（再生バーの実況）
+/// 録画の実況は jkrec-on・jkrec-off（設定「録画時に実況も保存する」）、replay-on・replay-off（再生バーの実況）。
+/// 音声は audio（音声の切り替えのボタンと同じく、次のトラックへ）。retune は今の局を選局し直す
 @MainActor
 enum DebugSnapshot {
     static func start(model: PlayerModel) {
@@ -43,6 +44,8 @@ enum DebugSnapshot {
                     case "record": if model.recording == nil { model.toggleRecording() }
                     case "record-stop": if model.recording != nil { model.toggleRecording() }
                     case "dump": dump(model)
+                    case "audio": model.cycleAudioTrack()
+                    case "retune": if let channel = model.current { model.play(channel) }
                     case "jkrec-on": model.jikkyo.recordsComments = true
                     case "jkrec-off": model.jikkyo.recordsComments = false
                     case "replay-on": model.jikkyoReplay.enabled = true
@@ -62,6 +65,7 @@ enum DebugSnapshot {
                     let replay = model.jikkyoReplay
                     line += "replay=\(replay.available ? "\(replay.enabled ? "on" : "off")/\(replay.count)件/表示\(replay.stage.active.count)@\(String(format: "%.1f", replay.now()))" : "-") "
                     line += "jkrec=\(model.jikkyo.recorder.map { "jk\($0.jk)/\($0.count)件/\($0.usesOwnConnection ? "裏" : "共有")" } ?? "-") "
+                    line += "audio=\(model.currentAudioTrack?.label ?? "-")/\(model.audioTracks.map(\.label).joined(separator: "|")) "
                     line += "status=\(model.status)\n"
                     FileHandle.standardError.write(Data(line.utf8))
                 }

@@ -295,6 +295,7 @@ struct PlayerPage: View {
                     .disabled(inPlayback || model.oneSegOnly || !model.oneSegAvailable)
                     .opacity(inPlayback ? 0.35 : 1)
                     .help(oneSegHelp)
+                AudioTrackToggle(model: model)
                 // 音量。ミュート（M でも切り替える）と、0〜100 のスライダー
                 IconButton(symbol: model.muted ? "speaker.slash.fill" : "speaker.wave.2",
                            help: model.muted ? "ミュート解除（M）" : "ミュート（M）", active: model.muted) { model.toggleMute() }
@@ -303,7 +304,7 @@ struct PlayerPage: View {
                     .controlSize(.small)
                     .help("音量（上下の矢印）")
                 IconButton(symbol: "", title: model.dualMono.label,
-                           help: "音声（主・副・主副）", active: model.dualMono != .main) { model.cycleDualMono() }
+                           help: "二か国語（デュアルモノ）の音声（主・副・主副）", active: model.dualMono != .main) { model.cycleDualMono() }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -509,6 +510,28 @@ struct JikkyoToggle: View {
         let help = playingRecording ? "実況（録画の再生中は使えません）" : jikkyo.stateLabel
         IconButton(symbol: "", title: "実況", help: help, active: jikkyo.enabled && !unavailable) {
             jikkyo.toggle()
+        }
+        .disabled(unavailable)
+        .opacity(unavailable ? 0.35 : 1)
+        // 押せないボタンにはヘルプが出ないことがあるので、外側にも付ける
+        .help(help)
+    }
+}
+
+/// 番組の音声のトラック（主音声・副音声）を順に切り替える。音声が 1 つしかないとき（MP4 の録画も）は押せなくする。
+/// 選局や録画を開くたびに主音声に戻る
+struct AudioTrackToggle: View {
+    @ObservedObject var model: PlayerModel
+
+    var body: some View {
+        let tracks = model.audioTracks
+        let current = model.currentAudioTrack
+        let unavailable = tracks.count < 2
+        let help = unavailable ? "音声の切り替え（この番組の音声は 1 つです）"
+            : "音声の切り替え（今: \(current?.label ?? "-")。" + tracks.map(\.label).joined(separator: " → ") + "）"
+        IconButton(symbol: "", title: unavailable ? "音声" : (current?.label ?? "音声"), help: help,
+                   active: !unavailable && current?.id != tracks.first?.id) {
+            model.cycleAudioTrack()
         }
         .disabled(unavailable)
         .opacity(unavailable ? 0.35 : 1)

@@ -282,6 +282,12 @@ final class PlayerModel: ObservableObject {
         player.onOneSegAvailable = { [weak self] available in
             MainActor.assumeIsolated { self?.oneSegAvailable = available }
         }
+        player.onAudioTracks = { [weak self] tracks, selected in
+            MainActor.assumeIsolated {
+                self?.audioTracks = tracks
+                self?.selectedAudio = selected
+            }
+        }
         jikkyoReplay.isHidden = { [weak jikkyo] text in jikkyo?.isNG(text) ?? false }
         player.onEndFile = { [weak self] reason in
             MainActor.assumeIsolated { self?.playbackEnded(reason) }
@@ -796,6 +802,8 @@ final class PlayerModel: ObservableObject {
             playing = "\(channel.number) \(channel.name)"
             playingChannel = channel.channel
             status = "選局中..."
+            // 主音声と副音声は、中継が読んだ PMT のコンポーネントタグで見分ける
+            player.setAudioTagSource { [captions = tee.captions] in captions.audioComponentTags }
             // fdclose:// は mpv が読み終えたら fd を閉じる
             player.load("fdclose://\(tee.mpvFD)", decoded: decoder != nil || usesPix)
             if !usesPix { watchVideo(channel, tee: tee, frames: player.renderedFrames) }
@@ -907,6 +915,8 @@ final class PlayerModel: ObservableObject {
         stop()
         playing = file
         status = "ファイル: \(file)"
+        let tags = CaptionExtractor.audioComponentTags(file: URL(fileURLWithPath: file))
+        player.setAudioTagSource { tags }
         player.load(file)
     }
 
@@ -970,6 +980,9 @@ final class PlayerModel: ObservableObject {
         showsGuide = false
         clock.reset()
         jikkyoReplay.load(JikkyoArchive.url(forRecordingID: item.id))
+        // 録画の TS に主音声と副音声があれば切り替えられるよう、先頭の PMT からコンポーネントタグを読む（MP4 には無い）
+        let tags = CaptionExtractor.audioComponentTags(file: url)
+        player.setAudioTagSource { tags }
         // ライブ向けの設定（放送の時刻のままの time-pos、1 スレッドのデコード）を、このファイルの間だけ戻す
         player.load(url.path, options: [("rebase-start-time", "yes"), ("vd-lavc-threads", "0")])
         clockTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -1175,6 +1188,19 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// 今の番組の音声のトラック（主音声が先頭）と、鳴らしているトラック。選局や録画を開くたびに主音声に戻る
+    @Published private(set) var audioTracks: [MPVPlayer.AudioTrack] = []
+    @Published private(set) var selectedAudio: Int64?
+
+    var currentAudioTrack: MPVPlayer.AudioTrack? {
+        audioTracks.first { $0.id == selectedAudio } ?? audioTracks.first
+    }
+
+    /// 音声のトラックを順に切り替える（主音声 → 副音声 → …）
+    func cycleAudioTrack() {
+        player.cycleAudioTrack()
+    }
+
     func cycleDualMono() {
         let all = DualMono.allCases
         dualMono = all[(all.firstIndex(of: dualMono)! + 1) % all.count]
@@ -1244,9 +1270,10 @@ final class PlayerModel: ObservableObject {
         jikkyo.stopRecording()
         recording = nil
         recordingSource = nil
-        // 変換では再生中の映像と音声を選べるようにする。フルセグも届いているときに、再生していない方を選ばないため
+        // 変換では再生中の映像と音声を選べるようにする。フルセグも届いているときに、再生していない方を選ばないため。
+        // 音声は、切り替えで副音声を鳴らしていても、その番組の主音声にする
         let video = player.int64Property("current-tracks/video/src-id")
-        let audio = player.int64Property("current-tracks/audio/src-id")
+        let audio = player.mainAudioPID ?? player.int64Property("current-tracks/audio/src-id")
         convert(url, video: video, audio: audio)
 
         guard case .reservation(let id) = source, id == activeReservationID else {

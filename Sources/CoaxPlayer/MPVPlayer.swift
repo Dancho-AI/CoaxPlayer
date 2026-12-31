@@ -116,7 +116,14 @@ final class MPVPlayer {
     /// URL（ファイルパスや fdclose://N）を再生する。decoded はデコーダーを通した TS か。
     /// options はこのファイルの間だけ効くオプション（loadfile の 4 つ目の引数。録画の再生で使う）
     func load(_ url: String, decoded: Bool = false, options: [(String, String)] = []) {
-        trackLock.withLock { self.decoded = decoded }
+        // 選局や録画を開くたびに主音声に戻す（前の局で選んだ副音声を引きずらない）
+        trackLock.withLock {
+            self.decoded = decoded
+            chosenAudio = nil
+            audioCandidates = []
+            selectedProgram = .none
+        }
+        publishAudioTracks()
         renderQueue.async {
             self.firstFrame = true
             self.blanked = true
@@ -147,6 +154,12 @@ final class MPVPlayer {
 
     func stop() {
         command(["stop"])
+        trackLock.withLock {
+            chosenAudio = nil
+            audioCandidates = []
+            selectedProgram = .none
+        }
+        publishAudioTracks()
         renderQueue.async {
             self.blanked = true
             self.awaitingReconfig = false
@@ -360,6 +373,7 @@ final class MPVPlayer {
                 }
             case MPV_EVENT_PROPERTY_CHANGE:
                 updateOneSegAvailability()
+                refreshAudio()
             case MPV_EVENT_FILE_LOADED:
                 if debug { log("file-loaded") }
                 renderQueue.async { if self.blanked { self.awaitingReconfig = true } }
@@ -447,6 +461,58 @@ final class MPVPlayer {
     private let trackLock = NSLock()
     private var oneSeg = false
     private var decoded = false
+    /// 音声の PID ごとのコンポーネントタグを返す（ライブは中継の PMT、録画の TS はファイルの先頭から読んだもの）
+    private var audioTagSource: () -> [UInt16: UInt8] = { [:] }
+    /// 利用者が音声の切り替えで選んだトラック。nil なら主音声。ファイルを読み込むたびに nil に戻す
+    private var chosenAudio: Int64?
+    /// 今の映像の番組の音声（主音声が先頭）
+    private var audioCandidates: [AudioTrack] = []
+    /// selectTracks で選んだ映像の番組。nil なら映像をまだ選んでいない（.none）か、番組が分からない（.some(nil)）
+    private var selectedProgram: Int64??
+
+    /// 音声のトラック 1 つ。label は「主音声」「副音声」など、切り替えのボタンに出す名前
+    struct AudioTrack: Equatable {
+        let id: Int64
+        let pid: Int64?
+        let tag: UInt8?
+        let label: String
+    }
+
+    /// 今の番組の音声のトラックと、鳴らしているトラックが変わったとき。メインスレッドで呼ぶ
+    var onAudioTracks: (([AudioTrack], Int64?) -> Void)?
+
+    /// 次に読み込むファイルの、音声のコンポーネントタグの読み先。load の前に呼ぶ
+    func setAudioTagSource(_ source: @escaping () -> [UInt16: UInt8]) {
+        trackLock.withLock { audioTagSource = source }
+    }
+
+    /// 主音声のトラックの PID（src-id）。録画を MP4 にするとき、切り替えで選んだ音声ではなく主音声を使うため
+    var mainAudioPID: Int64? {
+        trackLock.withLock { audioCandidates.first?.pid }
+    }
+
+    /// 今の番組の音声を、主音声 → 副音声 → … の順に切り替える。メインスレッドで呼ぶ
+    func cycleAudioTrack() {
+        guard let mpv else { return }
+        let next: Int64? = trackLock.withLock {
+            guard audioCandidates.count > 1 else { return nil }
+            let current = chosenAudio ?? audioCandidates[0].id
+            let index = audioCandidates.firstIndex { $0.id == current } ?? 0
+            let next = audioCandidates[(index + 1) % audioCandidates.count]
+            chosenAudio = next.id == audioCandidates[0].id ? nil : next.id
+            return next.id
+        }
+        guard let next else { return }
+        _ = mpv_set_property_string(mpv, "aid", String(next))
+        if debug { log("音声を切り替える: aid=\(next)") }
+        publishAudioTracks()
+    }
+
+    private func publishAudioTracks() {
+        let (tracks, chosen) = trackLock.withLock { (audioCandidates, chosenAudio) }
+        let selected = chosen ?? tracks.first?.id
+        DispatchQueue.main.async { [weak self] in self?.onAudioTracks?(tracks, selected) }
+    }
 
     /// 映像と音声のトラックを選ぶ。on_preloaded と、ワンセグ・フルセグの切り替えで呼ぶ。
     /// フルセグを再生できないと、mpv は先頭のフルセグを選んで何も映らないので、ワンセグ（H.264）にする。
@@ -469,12 +535,96 @@ final class MPVPlayer {
         guard let video = preferOneSeg ? (oneSeg ?? fullSeg) : (fullSeg ?? oneSeg) else {
             _ = mpv_set_property_string(mpv, "vid", "auto")
             _ = mpv_set_property_string(mpv, "aid", "auto")
+            trackLock.withLock {
+                audioCandidates = []
+                selectedProgram = .none
+            }
+            publishAudioTracks()
             return
         }
         _ = mpv_set_property_string(mpv, "vid", String(video.id))
-        let audio = tracks.first { $0.type == "audio" && $0.program != nil && $0.program == video.program }
-        _ = mpv_set_property_string(mpv, "aid", audio.map { String($0.id) } ?? "auto")
         if debug { log("映像を選ぶ: vid=\(video.id) codec=\(video.codec) program=\(video.program ?? -1)") }
+        trackLock.withLock { selectedProgram = .some(video.program) }
+        selectAudio(program: video.program, count: count)
+    }
+
+    /// 映像と同じ番組の音声から、主音声（利用者が切り替えていればそのトラック）を選ぶ。
+    /// 主音声は、TR-B14 のコンポーネントタグがいちばん小さいもの（フルセグは 0x10、ワンセグは 0x83。副音声はそれより大きい）。
+    /// タグが分からなければ PID の小さい順にする。番組が分からない（MP4 など）ときは、音声が 1 つなら mpv に任せる
+    private func selectAudio(program: Int64?, count: Int64) {
+        guard let mpv else { return }
+        let tags = trackLock.withLock { audioTagSource }()
+        struct Audio { let n: Int64, id: Int64, pid: Int64?, program: Int64?, codec: String, lang: String?, title: String?, tag: UInt8? }
+        let all = (0..<count).compactMap { n -> Audio? in
+            guard stringProperty("track-list/\(n)/type") == "audio", let id = int64Property("track-list/\(n)/id") else { return nil }
+            let pid = int64Property("track-list/\(n)/src-id")
+            return Audio(n: n, id: id, pid: pid, program: int64Property("track-list/\(n)/program-id"),
+                         codec: stringProperty("track-list/\(n)/codec") ?? "",
+                         lang: stringProperty("track-list/\(n)/lang"), title: stringProperty("track-list/\(n)/title"),
+                         tag: pid.flatMap { UInt16(exactly: $0) }.flatMap { tags[$0] })
+        }
+        if debug {
+            for a in all {
+                log("音声のトラック: id=\(a.id) pid=\(a.pid.map { String(format: "0x%llx", $0) } ?? "-") program=\(a.program ?? -1) "
+                    + "codec=\(a.codec) lang=\(a.lang ?? "-") title=\(a.title ?? "-") "
+                    + "tag=\(a.tag.map { String(format: "0x%02x", $0) } ?? "-") "
+                    + "ch=\(stringProperty("track-list/\(a.n)/demux-channel-count") ?? "-") "
+                    + "ff-index=\(stringProperty("track-list/\(a.n)/ff-index") ?? "-") default=\(stringProperty("track-list/\(a.n)/default") ?? "-")")
+            }
+        }
+        let sorted = all.filter { program == nil || $0.program == program }
+            .sorted { ($0.tag.map(Int.init) ?? 0x100, $0.pid ?? .max, $0.id) < ($1.tag.map(Int.init) ?? 0x100, $1.pid ?? .max, $1.id) }
+        let mainTag = sorted.first?.tag
+        var subNumber = 0
+        let candidates = sorted.enumerated().map { index, a -> AudioTrack in
+            let label: String
+            if mainTag != nil, a.tag != nil {
+                if index == 0 {
+                    label = "主音声"
+                } else {
+                    subNumber += 1
+                    label = subNumber == 1 ? "副音声" : "副音声\(subNumber)"
+                }
+            } else {
+                label = "音声\(index + 1)"
+            }
+            return AudioTrack(id: a.id, pid: a.pid, tag: a.tag, label: label)
+        }
+        let chosen: Int64? = trackLock.withLock {
+            audioCandidates = candidates
+            if let c = chosenAudio, !candidates.contains(where: { $0.id == c }) { chosenAudio = nil }
+            return chosenAudio
+        }
+        let aid: String
+        if program == nil && candidates.count <= 1 {
+            aid = "auto"
+        } else {
+            aid = (chosen ?? candidates.first?.id).map { String($0) } ?? "auto"
+        }
+        _ = mpv_set_property_string(mpv, "aid", aid)
+        if debug {
+            let reason = chosen != nil ? "切り替えで選んだもの"
+                : aid == "auto" ? "番組が分からず音声が 1 つ以下なので mpv に任せる"
+                : mainTag != nil ? "コンポーネントタグが最小" : candidates.isEmpty ? "候補なし" : "タグが無いので PID 順"
+            log("音声を選ぶ: aid=\(aid)（\(reason)）候補=\(candidates.map { "\($0.id):\($0.label)" }.joined(separator: ","))")
+        }
+        publishAudioTracks()
+    }
+
+    /// 解析の後でトラックが増減したとき、今の映像の番組の音声を選び直す（切り替えで選んだトラックは保つ）
+    private func refreshAudio() {
+        // 映像を選ぶ前（on_preloaded の前）は何もしない
+        guard let count = int64Property("track-list/count"),
+              case .some(let program) = trackLock.withLock({ selectedProgram }) else { return }
+        // 同じ番組の音声の顔ぶれが変わったときだけ選び直す（PMT の更新で副音声が足された、など）
+        let ids = (0..<count).compactMap { n -> Int64? in
+            guard stringProperty("track-list/\(n)/type") == "audio",
+                  program == nil || int64Property("track-list/\(n)/program-id") == program else { return nil }
+            return int64Property("track-list/\(n)/id")
+        }
+        let before = trackLock.withLock { audioCandidates.map(\.id) }
+        guard Set(ids) != Set(before) else { return }
+        selectAudio(program: program, count: count)
     }
 
     /// 動作確認用。再生中の映像のトラック・コーデック・大きさ

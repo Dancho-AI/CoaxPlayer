@@ -19,6 +19,23 @@ final class CaptionExtractor {
     private var selectedVideo: UInt16?
     /// 映像の PID ごとの、同じ番組の字幕
     private var captions: [UInt16: Caption] = [:]
+    /// 音声の PID ごとのコンポーネントタグ（ストリーム識別記述子）。主音声と副音声を見分けるのに使う
+    private var audioTags: [UInt16: UInt8] = [:]
+
+    /// これまでに読んだ PMT にあった音声の PID と、そのコンポーネントタグ。どのスレッドから呼んでもよい
+    var audioComponentTags: [UInt16: UInt8] {
+        lock.withLock { audioTags }
+    }
+
+    /// 録画の TS など、ファイルの先頭を読んで音声のコンポーネントタグを集める（PMT は 0.1 秒ごとに来るので、先頭で足りる）
+    static func audioComponentTags(file url: URL, bytes: Int = 4 << 20) -> [UInt16: UInt8] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [:] }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: bytes), !data.isEmpty else { return [:] }
+        let extractor = CaptionExtractor()
+        extractor.feed([UInt8](data)[...])
+        return extractor.audioComponentTags
+    }
 
     // 以下は中継のスレッドでのみ触る
     private var pmtPIDs = Set<UInt16>(0x1fc8...0x1fcf)
@@ -96,6 +113,7 @@ final class CaptionExtractor {
         var i = 12 + (Int(s[10] & 0x0f) << 8 | Int(s[11]))
         var videos: [UInt16] = []
         var caption: Caption?
+        var audios: [UInt16: UInt8] = [:]
         while i + 5 <= end {
             let type = s[i]
             let pid = UInt16(s[i + 1] & 0x1f) << 8 | UInt16(s[i + 2])
@@ -105,15 +123,32 @@ final class CaptionExtractor {
                 videos.append(pid)
             case 0x06 where caption == nil:
                 caption = captionProfile(s[(i + 5)..<infoEnd]).map { Caption(pid: pid, profile: $0) }
+            case 0x03, 0x04, 0x0f, 0x11:  // MPEG 音声、AAC（ADTS・LATM）
+                if let tag = componentTag(s[(i + 5)..<infoEnd]) { audios[pid] = tag }
             default:
                 break
             }
             i = infoEnd
         }
+        if !audios.isEmpty {
+            lock.withLock { audioTags.merge(audios) { $1 } }
+        }
         guard let caption else { return }
         lock.withLock {
             for video in videos { captions[video] = caption }
         }
+    }
+
+    /// 記述子からコンポーネントタグ（ストリーム識別記述子）を読む
+    private func componentTag(_ d: ArraySlice<UInt8>) -> UInt8? {
+        var i = d.startIndex
+        while i + 2 <= d.endIndex {
+            let length = Int(d[i + 1])
+            guard i + 2 + length <= d.endIndex else { break }
+            if d[i] == 0x52, length >= 1 { return d[i + 2] }
+            i += 2 + length
+        }
+        return nil
     }
 
     /// 記述子から字幕の種類を読む。文字スーパーなど字幕でないものは nil
