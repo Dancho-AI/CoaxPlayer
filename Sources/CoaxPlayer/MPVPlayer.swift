@@ -604,8 +604,9 @@ final class MPVPlayer {
         _ = mpv_set_property_string(mpv, "aid", aid)
         if debug {
             let reason = chosen != nil ? "切り替えで選んだもの"
-                : aid == "auto" ? "番組が分からず音声が 1 つ以下なので mpv に任せる"
-                : mainTag != nil ? "コンポーネントタグが最小" : candidates.isEmpty ? "候補なし" : "タグが無いので PID 順"
+                : candidates.isEmpty ? "この番組の音声のトラックがまだ無いので mpv に任せる"
+                : aid == "auto" ? "番組が分からず音声が 1 つなので mpv に任せる"
+                : mainTag != nil ? "コンポーネントタグが最小" : "タグが無いので PID 順"
             log("音声を選ぶ: aid=\(aid)（\(reason)）候補=\(candidates.map { "\($0.id):\($0.label)" }.joined(separator: ","))")
         }
         publishAudioTracks()
